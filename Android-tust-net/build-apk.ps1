@@ -74,8 +74,8 @@ Invoke-Checked $Aapt2 @(
     "--java", $GenDir,
     "--min-sdk-version", "23",
     "--target-sdk-version", "35",
-    "--version-code", "2",
-    "--version-name", "1.2",
+    "--version-code", "3",
+    "--version-name", "1.3",
     "-o", $UnsignedResApk,
     $ResZip
 )

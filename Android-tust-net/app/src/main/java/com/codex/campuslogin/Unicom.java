@@ -10,7 +10,13 @@ final class Unicom {
     private static final String MAC = "000000000000";
     private static final Pattern ROW = Pattern.compile(
             "(?is)<label\\b[^>]*>([^<>]+)</label>\\s*(?:</div>\\s*)?<div\\b[^>]*>(.*?)</div>");
-    private static final Pattern UID = Pattern.compile("\\buid\\s*=\\s*['\"]([^'\"]+)['\"]");
+    private static final Pattern UID = Pattern.compile(
+            "(?i)(?:\\buid\\s*=|\"uid\"\\s*:)\\s*['\"]([^'\"]*)['\"]");
+    static final String[] LABELS = {"校园网", "中国联通", "中国移动", "中国电信"};
+    static final String[] SUFFIXES = {"", "@unicom", "@cmcc", "@telecom"};
+    static final String ONLINE = "当前账号已在线！";
+    static final String OFFLINE = "当前未登录，请点击联网按钮！";
+    static final String UNKNOWN = "未能确认本机在线账号或联网方式，请刷新后重试";
 
     static final String LOCK_NOTICE = "由于连续多次登录失败，您的账号已被系统锁定，请于半小时后再次尝试操作或联系网管中心解除锁定！";
 
@@ -70,16 +76,61 @@ final class Unicom {
     }
 
     static final class Session {
-        final String uid, ip;
+        final String uid, ip, account;
+        final int operator;
 
         Session(String uid, String ip) {
-            this.uid = uid;
+            this.uid = uid.trim().replaceFirst("^,0,", "");
             this.ip = ip;
+            int at = this.uid.indexOf('@');
+            account = at < 0 ? this.uid : this.uid.substring(0, at);
+            String suffix = at < 0 ? "" : this.uid.substring(at);
+            int index = -1;
+            if (account.matches("[A-Za-z0-9_.-]+")) {
+                if ("@tust".equalsIgnoreCase(suffix)) index = 0;
+                for (int i = 0; i < SUFFIXES.length; i++) {
+                    if (SUFFIXES[i].equalsIgnoreCase(suffix)) index = i;
+                }
+            }
+            operator = index;
         }
 
-        boolean matches(String account) {
-            return uid.equalsIgnoreCase(account + "@unicom");
+        boolean matches(String selected, int line) {
+            return operator >= 0 && operator == line && account.equals(studentNumber(selected));
         }
+
+        boolean matches(String selected) {
+            return matches(selected, 1);
+        }
+
+        boolean canDisconnect() {
+            return operator >= 0 && !ip.isEmpty();
+        }
+
+        String notice(String selected, int line) {
+            if (uid.isEmpty()) return ip.isEmpty() ? UNKNOWN : OFFLINE;
+            if (operator < 0) return UNKNOWN;
+            if (matches(selected, line)) return ONLINE;
+            return "当前" + account + "（" + LABELS[operator] + "）已在线，切换账号请先点击注销按钮！";
+        }
+
+        String loggedOut() {
+            return account + "已注销，请登录新账号！";
+        }
+
+        String disconnectUrl() throws Exception {
+            if (!canDisconnect()) throw new IllegalStateException(UNKNOWN);
+            if (operator == 1) return logoutUrl(ip);
+            // Campus, CMCC and Telecom use the original non-Unicom portal logout.
+            return PORTAL + "logout?callback=dr1002&login_method=1&user_account=drcom&user_password=123"
+                    + "&wlan_user_ip=" + URLEncoder.encode(ip, "UTF-8")
+                    + "&wlan_user_ipv6=&wlan_vlan_id=0&wlan_user_mac=000000000000"
+                    + "&wlan_ac_ip=10.10.102.49&wlan_ac_name=&jsVersion=4.1.3&v=1873&lang=zh";
+        }
+    }
+
+    static String studentNumber(String input) {
+        return input.trim().replaceFirst("^,0,", "").replaceFirst("(?i)@(unicom|cmcc|telecom|tust)$", "");
     }
 
     interface Checks {
@@ -97,7 +148,7 @@ final class Unicom {
             checks.waitForSession(delay);
             Session after = checks.readSession();
             if (!after.uid.isEmpty() && !after.matches(account)) {
-                return "网关显示其他账号或线路在线，请核对账号";
+                return after.notice(account, 1);
             }
             if (!after.ip.isEmpty() && !target.equals(after.ip)) {
                 return "网关地址已变化，请重新点击联网";

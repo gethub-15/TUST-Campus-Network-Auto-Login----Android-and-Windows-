@@ -2,6 +2,8 @@ package com.codex.campuslogin;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Canvas;
 import android.graphics.Paint;
@@ -13,6 +15,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -61,9 +64,9 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 public class MainActivity extends Activity {
+    private static final String REPOSITORY = "https://github.com/gethub-15/TUST-Campus-Network-Auto-Login----Android-and-Windows-";
     private static final String PORTAL_HOST = "http://10.10.102.50";
     private static final String PORTAL_LOGIN = "http://10.10.102.50:801/eportal/portal/login";
-    private static final String PORTAL_LOGOUT = "http://10.10.102.50:801/eportal/portal/logout";
     private static final String PORTAL_ONLINE_LIST = "http://10.10.102.50:801/eportal/portal/online_list";
     private static final String[] USS_HOSTS = {"http://uss.tust.edu.cn", "http://59.67.5.95"};
     private static final String AC_IP = "10.10.102.49";
@@ -73,18 +76,8 @@ public class MainActivity extends Activity {
     private String ussAccount = "";
     private volatile String ussWarning = "";
     private boolean ussSubmitted;
-    private static final String[] OPERATOR_LABELS = {
-            "\u6821\u56ed\u7f51",
-            "\u4e2d\u56fd\u8054\u901a",
-            "\u4e2d\u56fd\u79fb\u52a8",
-            "\u4e2d\u56fd\u7535\u4fe1"
-    };
-    private static final String[] OPERATOR_SUFFIXES = {
-            "",
-            "@unicom",
-            "@cmcc",
-            "@telecom"
-    };
+    private static final String[] OPERATOR_LABELS = Unicom.LABELS;
+    private static final String[] OPERATOR_SUFFIXES = Unicom.SUFFIXES;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private EditText accountInput;
@@ -174,7 +167,28 @@ public class MainActivity extends Activity {
         title.setTextSize(isTvLike() ? 36 : 32);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setGravity(Gravity.CENTER);
-        root.addView(title, fullWidth());
+        LinearLayout header = new LinearLayout(this);
+        header.setGravity(Gravity.CENTER);
+        int linkSize = dp(isTvLike() ? 56 : 48);
+        title.setMaxWidth(Math.max(dp(96), dp(getResources().getConfiguration().screenWidthDp - 44) - 2 * linkSize));
+        // Symmetric slots keep the app name aligned with the subtitle.
+        header.addView(new View(this), new LinearLayout.LayoutParams(linkSize, 1));
+        header.addView(title, new LinearLayout.LayoutParams(-2, -2));
+        ImageButton repository = new ImageButton(this);
+        repository.setId(View.generateViewId());
+        repository.setContentDescription("在浏览器中打开 GitHub 项目仓库");
+        repository.setImageResource(R.drawable.ic_github);
+        repository.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);
+        int pad = dp(12);
+        repository.setPadding(pad, pad, pad, pad);
+        repository.setBackgroundColor(0x00000000);
+        repository.setOnClickListener(v -> openRepository());
+        repository.setOnFocusChangeListener((v, focused) -> {
+            repository.setColorFilter(focused ? 0xFFFFFFFF : 0xFF23272D);
+            repository.setBackground(roundRect(focused ? 0xFF1D4ED8 : 0, 0, dp(12), 0));
+        });
+        header.addView(repository, new LinearLayout.LayoutParams(linkSize, linkSize));
+        root.addView(header, fullWidth());
 
         TextView subtitle = new TextView(this);
         subtitle.setText("\u6821\u56ed\u7f51\u4e00\u952e\u8fde\u63a5");
@@ -193,6 +207,13 @@ public class MainActivity extends Activity {
         root.addView(panel, panelParams);
 
         accountInput = addAccountInput(panel);
+        accountInput.setId(View.generateViewId());
+        accountInput.setNextFocusUpId(repository.getId());
+        accountDropdownButton.setNextFocusUpId(repository.getId());
+        repository.setNextFocusDownId(accountInput.getId());
+        // Preserve the original initial focus during TV layout.
+        repository.setFocusable(false);
+        repository.post(() -> repository.setFocusable(true));
         passwordInput = addPasswordInput(panel);
         operatorSpinner = addOperatorSpinner(panel);
 
@@ -217,6 +238,18 @@ public class MainActivity extends Activity {
         resultPanel.addView(detailRows, new LinearLayout.LayoutParams(-1, -2));
         displayDetails("等待登录结果");
         setContentView(scrollView);
+    }
+
+    private void openRepository() {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(REPOSITORY)));
+        } catch (ActivityNotFoundException | SecurityException unavailable) {
+            new AlertDialog.Builder(this)
+                    .setTitle("GitHub 项目仓库")
+                    .setMessage("无法打开浏览器，可在其他设备上访问以下地址。\n\n" + REPOSITORY)
+                    .setPositiveButton("关闭", null)
+                    .show();
+        }
     }
 
     private EditText addAccountInput(LinearLayout root) {
@@ -650,7 +683,7 @@ public class MainActivity extends Activity {
     }
 
     private void login() {
-        String account = textOf(accountInput);
+        String account = Unicom.studentNumber(textOf(accountInput));
         String password = textOf(passwordInput);
         String operator = selectedOperator();
         if (TextUtils.isEmpty(account) || TextUtils.isEmpty(password)) {
@@ -659,7 +692,7 @@ public class MainActivity extends Activity {
         }
 
         if ("1".equals(operator)) {
-            runUnicom(Action.LOGIN, account, password);
+            runPortal(Action.LOGIN, account, password);
             return;
         }
         setActionBusy(loginButton, "\u8054\u7f51\u4e2d...", "\u6b63\u5728\u8fde\u63a5\u6821\u56ed\u7f51...");
@@ -676,17 +709,17 @@ public class MainActivity extends Activity {
                     return;
                 }
 
-                String portalPage = "";
-                try {
-                    portalPage = httpGet(buildPortalUrl(ip), 8000);
-                    if (containsAny(portalPage, "\u6ce8\u9500\u9875", "olflow=")) {
-                        FlowInfo flow = parseFlow(portalPage);
-                        showResult("\u5df2\u767b\u5f55\uff1a\u8bbe\u5907 IP " + ip, formatFlow(flow, ip), true, Notice.SUCCESS);
-                        return;
-                    }
-                } catch (Exception ignored) {
-                    // Some campus networks block the portal landing page but still accept the login API.
+                String[] query = new String[1];
+                String gatewayPage = httpGet(PORTAL_HOST + "/", 4500, query);
+                Unicom.Session live = new Unicom.Session(Unicom.onlineAccount(gatewayPage),
+                        Unicom.clientIpv4(query[0], gatewayPage, ""));
+                if (!live.uid.isEmpty()) {
+                    showResult(live.notice(account, safeOperatorIndex(operator)),
+                            selectedDetails(account, password, safeOperatorIndex(operator), live.ip),
+                            true, Notice.SILENT);
+                    return;
                 }
+                if (!live.ip.isEmpty()) ip = live.ip;
 
                 String loginResult = httpGet(buildLoginUrl(ip, account, password, operator), 10000);
                 if (containsAny(loginResult, "\u534f\u8bae\u8ba4\u8bc1\u6210\u529f", "\"result\":\"1\"", "\u8ba4\u8bc1\u6210\u529f")) {
@@ -701,7 +734,7 @@ public class MainActivity extends Activity {
                         // Portal authentication is independent of USS.
                     }
                     FlowInfo flow = parseFlow(flowSource);
-                    showResult("\u767b\u5f55\u6210\u529f\uff1a\u8bbe\u5907 IP " + ip, formatFlow(flow, ip), true, Notice.SUCCESS);
+                    showResult(Unicom.ONLINE, formatFlow(flow, ip), true, Notice.SUCCESS);
                 } else if (isAlreadyOnline(loginResult)) {
                     String flowSource = loginResult;
                     try {
@@ -719,7 +752,7 @@ public class MainActivity extends Activity {
                         // Portal authentication is independent of USS.
                     }
                     FlowInfo flow = parseFlow(flowSource);
-                    showResult("\u8be5\u8d26\u53f7\u5df2\u767b\u5f55\uff1a\u8bbe\u5907 IP " + ip, formatFlow(flow, ip), true, Notice.SUCCESS);
+                    showResult(Unicom.ONLINE, formatFlow(flow, ip), true, Notice.SUCCESS);
                 } else {
                     String error = classifyLoginError(loginResult);
                     showResult(error, "\u6d41\u91cf\uff1a\u672a\u77e5", false, Notice.ERROR);
@@ -731,135 +764,16 @@ public class MainActivity extends Activity {
     }
 
     private void detectLoginState() {
-        String account = textOf(accountInput);
-        String password = textOf(passwordInput);
-        if (TextUtils.isEmpty(account) || TextUtils.isEmpty(password)) {
-            showResult("\u672a\u767b\u5f55\uff1a\u8bf7\u5148\u586b\u5199\u5b66\u53f7\u548c\u5bc6\u7801", "\u6d41\u91cf\uff1a\u7b49\u5f85\u767b\u5f55\u7ed3\u679c", false, Notice.SILENT);
-            return;
-        }
-        if ("1".equals(selectedOperator())) {
-            runUnicom(Action.DETECT, account, password);
-            return;
-        }
-        String suffix = operatorSuffix(selectedOperator());
-        setBusy(true, "\u6b63\u5728\u68c0\u6d4b\u767b\u5f55\u72b6\u6001...");
-        new Thread(() -> {
-            try {
-                bindToWifiIfAvailable();
-                if (!isOnCampusWifi()) {
-                    showResult("\u672a\u8fde\u63a5\u5230\u6b63\u786e\u7684\u6821\u56ed\u7f51 Wi-Fi", "\u6d41\u91cf\uff1a\u7b49\u5f85\u767b\u5f55\u7ed3\u679c", false, Notice.SILENT);
-                    return;
-                }
-                String ip = getLocalIpv4();
-                if (TextUtils.isEmpty(ip)) {
-                    showResult("\u8bf7\u5148\u8fde\u63a5\u6821\u56ed\u7f51 Wi-Fi", "\u6d41\u91cf\uff1a\u7b49\u5f85\u767b\u5f55\u7ed3\u679c", false, Notice.SILENT);
-                    return;
-                }
-                String uid = "";
-                try {
-                    uid = Unicom.onlineAccount(httpGet(PORTAL_HOST + "/", 4500));
-                } catch (Exception ignored) {
-                    // Fall back to the device list if the portal has no UID.
-                }
-                String student = account;
-                String domain = suffix.isEmpty() ? "@tust" : suffix;
-                if (student.endsWith(domain)) student = student.substring(0, student.length() - domain.length());
-                boolean connected = uid.equalsIgnoreCase(student + domain)
-                        || (suffix.isEmpty() && uid.equalsIgnoreCase(student));
-                String detail = "暂未获取到该账号的流量信息";
-                try {
-                    String source = queryUssFlow(student, password);
-                    String owner = Unicom.parse(source).account;
-                    boolean matches = owner.isEmpty() ? isCurrentAccount(source, student)
-                            : owner.equals(student) || owner.equalsIgnoreCase(student + domain);
-                    if (matches) {
-                        int marker = source.lastIndexOf(ONLINE_LIST_MARKER);
-                        String devices = marker < 0 ? "" : source.substring(marker + ONLINE_LIST_MARKER.length());
-                        if (uid.isEmpty()) connected = extractOnlineIps(devices).contains(ip);
-                        detail = formatFlow(parseFlow(source), ip);
-                    }
-                } catch (Exception ignored) {
-                    // USS may be unavailable while the portal remains connected.
-                }
-                if (connected) {
-                    showResult("当前账号已连接：设备 IP " + ip, detail, true, Notice.SILENT);
-                } else if (!uid.isEmpty()) {
-                    showResult("本机已有其他账号或线路在线，请先注销", detail, true, Notice.SILENT);
-                } else {
-                    showResult("未检测到本机登录：设备 IP " + ip, detail, false, Notice.SILENT);
-                }
-            } catch (Exception ex) {
-                showResult("\u672a\u68c0\u6d4b\u5230\u5df2\u767b\u5f55\u72b6\u6001", "\u6d41\u91cf\uff1a\u7b49\u5f85\u767b\u5f55\u7ed3\u679c", false, Notice.SILENT);
-            }
-        }).start();
+        runPortal(Action.DETECT, textOf(accountInput), textOf(passwordInput));
     }
 
     private void refreshFlow() {
-        if ("1".equals(selectedOperator())) {
-            runUnicom(Action.REFRESH, textOf(accountInput), textOf(passwordInput));
-            return;
-        }
-        String account = textOf(accountInput);
-        String password = textOf(passwordInput);
-        setActionBusy(refreshButton, "\u5237\u65b0\u4e2d...", "\u6b63\u5728\u5237\u65b0\u6d41\u91cf...");
-        new Thread(() -> {
-            try {
-                bindToWifiIfAvailable();
-                if (!isOnCampusWifi()) {
-                    showResult("\u672a\u8fde\u63a5\u5230\u6b63\u786e\u7684\u6821\u56ed\u7f51 Wi-Fi", lastDetail, false, Notice.ERROR);
-                    return;
-                }
-                String ip = getLocalIpv4();
-                String flowSource = "";
-                try {
-                    flowSource += httpGet(buildPortalUrl(ip), 8000);
-                } catch (Exception ignored) {
-                }
-                try {
-                    flowSource += "\n" + httpGet(buildOnlineListUrl(ip), 8000);
-                } catch (Exception ignored) {
-                }
-                try {
-                    flowSource += "\n" + queryUssFlow(account, password);
-                } catch (Exception ex) {
-                    // Portal data remains available.
-                }
-                FlowInfo flow = parseFlow(flowSource);
-                if (isCurrentAccount(flowSource, account)) {
-                    showResult("\u6d41\u91cf\u5df2\u5237\u65b0", formatFlow(flow, ip), true, Notice.SUCCESS);
-                } else {
-                    showResult("\u5df2\u8fde\u63a5\u6821\u56ed\u7f51\uff0c\u4f46\u4e0d\u662f\u5f53\u524d\u5b66\u53f7", "\u6d41\u91cf\uff1a\u7b49\u5f85\u767b\u5f55\u7ed3\u679c", false, Notice.ERROR);
-                }
-            } catch (Exception ex) {
-                showResult("\u5237\u65b0\u5931\u8d25\uff1a" + ex.getClass().getSimpleName() + ": " + safeMessage(ex), lastDetail, true, Notice.ERROR);
-            }
-        }).start();
+        runPortal(Action.REFRESH, textOf(accountInput), textOf(passwordInput));
     }
 
     private void logout() {
-        if ("1".equals(selectedOperator())) {
-            runUnicom(Action.LOGOUT, textOf(accountInput), "");
-            return;
-        }
-        setActionBusy(logoutButton, "\u6ce8\u9500\u4e2d...", "\u6b63\u5728\u6ce8\u9500...");
-        new Thread(() -> {
-            try {
-                bindToWifiIfAvailable();
-                if (!isOnCampusWifi()) {
-                    showResult("\u672a\u8fde\u63a5\u5230\u6b63\u786e\u7684\u6821\u56ed\u7f51 Wi-Fi", lastDetail, true, Notice.ERROR);
-                    return;
-                }
-                String ip = getLocalIpv4();
-                String result = httpGet(buildLogoutUrl(ip), 10000);
-                if (containsAny(result, "\u6ce8\u9500\u6210\u529f", "logout", "\"result\":\"1\"", "\u4e0a\u7f51\u767b\u5f55\u9875")) {
-                    showResult("\u5df2\u6ce8\u9500", "\u6d41\u91cf\uff1a\u7b49\u5f85\u767b\u5f55\u7ed3\u679c", false, Notice.SUCCESS);
-                } else {
-                    showResult("\u6ce8\u9500\u8bf7\u6c42\u5df2\u53d1\u9001\uff1a" + trimForDisplay(result), "\u6d41\u91cf\uff1a\u7b49\u5f85\u767b\u5f55\u7ed3\u679c", false, Notice.ERROR);
-                }
-            } catch (Exception ex) {
-                showResult("\u6ce8\u9500\u5931\u8d25\uff1a" + ex.getClass().getSimpleName() + ": " + safeMessage(ex), lastDetail, true, Notice.ERROR);
-            }
-        }).start();
+        // The form is not an authority for the session that will be disconnected.
+        runPortal(Action.LOGOUT, "", "");
     }
 
     private enum Action { LOGIN, DETECT, REFRESH, LOGOUT }
@@ -958,16 +872,72 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void runUnicom(Action action, String input, String password) {
-        String account = Unicom.student(input);
-        String previous = lastDetail;
-        if (account.isEmpty()) {
-            showResult("请填写学号", "等待查询", false, action == Action.DETECT ? Notice.SILENT : Notice.ERROR);
+    private String selectedDetails(String input, String password, int line, String ip) {
+        String student = Unicom.studentNumber(input);
+        if (student.isEmpty() || password.isEmpty()) return "请填写学号和密码";
+        String dashboard;
+        try {
+            dashboard = queryUssFlow(student, password);
+        } catch (Exception unavailable) {
+            return line == 1 ? Unicom.parse("").display(student) : "流量信息暂不可用";
+        }
+        int marker = dashboard.lastIndexOf(ONLINE_LIST_MARKER);
+        String page = marker < 0 ? dashboard : dashboard.substring(0, marker);
+        String devices = marker < 0 ? "" : dashboard.substring(marker + ONLINE_LIST_MARKER.length());
+        Unicom.Plan plan = Unicom.parse(page);
+        if (line == 1) {
+            String detail = plan.display(student);
+            if (plan.matches(student) && !devices.isEmpty()) {
+                String count = "[]".equals(devices.trim()) ? "0 台" : formatOnlineStatus(parseFlow(devices), ip);
+                detail += "\n当前在线：" + count;
+            }
+            return detail;
+        }
+        String suffix = line == 0 ? "@tust" : OPERATOR_SUFFIXES[line];
+        boolean valid = plan.account.isEmpty() ? isCurrentAccount(page, student)
+                : plan.account.equals(student) || plan.account.equalsIgnoreCase(student + suffix);
+        return valid ? formatFlow(parseFlow(dashboard), ip) : "未取得所选账号的流量信息";
+    }
+
+    private void disconnectCurrent(WifiChecks checks, Unicom.Session live, String previous) {
+        if (!live.canDisconnect()) {
+            boolean offline = live.uid.isEmpty() && !live.ip.isEmpty();
+            showResult(offline ? Unicom.OFFLINE : Unicom.UNKNOWN, previous, !offline,
+                    offline ? Notice.SILENT : Notice.ERROR);
             return;
         }
+        if (live.operator == 1) {
+            try {
+                httpGet(Unicom.unbindUrl(ipToUnsignedInt(live.ip), live.account), 3500);
+            } catch (Exception ignored) {
+                // A missing MAC binding does not prevent Radius logout.
+            }
+        }
+        String failure;
+        try {
+            String reply = httpGet(live.disconnectUrl(), 10000);
+            if (portalSuccess(reply, "注销成功")) {
+                showResult(live.loggedOut(), previous, false, Notice.SUCCESS);
+                return;
+            }
+            failure = logoutFailure(reply, live.ip);
+        } catch (Exception ex) {
+            failure = "注销请求异常：" + ex.getClass().getSimpleName();
+        }
+        Unicom.Session after = checks.readSession();
+        boolean offline = after.uid.isEmpty() && !after.ip.isEmpty();
+        String state = after.operator >= 0 ? "当前" + after.account + "（"
+                + OPERATOR_LABELS[after.operator] + "）仍在线" : offline ? Unicom.OFFLINE : Unicom.UNKNOWN;
+        showResult(failure + "，" + state, previous, !offline, Notice.ERROR);
+    }
+
+    private void runPortal(Action action, String input, String password) {
+        String account = Unicom.studentNumber(input);
+        int line = safeOperatorIndex(selectedOperator());
+        String previous = lastDetail;
         if (action == Action.LOGIN) setActionBusy(loginButton, "联网中…", "正在连接中国联通…");
         else if (action == Action.LOGOUT) setActionBusy(logoutButton, "注销中…", "正在注销…");
-        else if (action == Action.REFRESH) setActionBusy(refreshButton, "刷新中…", "正在刷新套餐…");
+        else if (action == Action.REFRESH) setActionBusy(refreshButton, "刷新中…", line == 1 ? "正在刷新套餐…" : "正在刷新流量…");
         else setBusy(true, "正在检测登录状态…");
 
         new Thread(() -> {
@@ -978,7 +948,7 @@ public class MainActivity extends Activity {
                 NetworkCapabilities caps = bound == null ? null : manager.getNetworkCapabilities(bound);
                 if (caps == null || !(caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
                         || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))) {
-                    showResult("请连接校园网", "等待查询", false, action == Action.DETECT ? Notice.SILENT : Notice.ERROR);
+                    showResult("请连接校园网", "等待查询", action == Action.LOGOUT, action == Action.DETECT ? Notice.SILENT : Notice.ERROR);
                     return;
                 }
                 WifiChecks checks = new WifiChecks(bound);
@@ -988,48 +958,29 @@ public class MainActivity extends Activity {
                     checks.waitForSession(600);
                     session = checks.readSession();
                 }
-                String ip = session.ip;
-                boolean current = session.matches(account);
-                boolean different = !session.uid.isEmpty() && !current;
-                if (manual && different) {
-                    showResult("本机在线账号或线路与所选不符，请核对后操作", previous, false, Notice.ERROR);
-                    return;
-                }
-                if (manual && ip.isEmpty()) {
-                    showResult("未取得校园网侧 IP，请稍后重试", previous, false, Notice.ERROR);
-                    return;
-                }
                 if (action == Action.LOGOUT) {
-                    if (current) {
-                        try {
-                            httpGet(Unicom.unbindUrl(ipToUnsignedInt(ip), account), 3500);
-                        } catch (Exception ignored) {
-                            // The final Radius response determines logout.
-                        }
-                    }
-                    String failure;
-                    try {
-                        String reply = httpGet(Unicom.logoutUrl(ip), 10000);
-                        if (portalSuccess(reply, "注销成功")) {
-                            showResult("已注销", "等待登录结果", false, Notice.SUCCESS);
-                            return;
-                        }
-                        failure = logoutFailure(reply, ip);
-                    } catch (Exception ex) {
-                        failure = "注销请求异常：" + ex.getClass().getSimpleName();
-                    }
-                    Unicom.Session after = checks.readSession();
-                    boolean stillOnline = after.matches(account) && ip.equals(after.ip) && checks.internetAvailable();
-                    showResult(failure + (stillOnline ? "，复查仍在线" : "，未确认本机联网，可直接重试联网"),
-                            previous, stillOnline, Notice.ERROR, after.matches(account));
+                    disconnectCurrent(checks, session, previous);
                     return;
                 }
-
-                boolean online = current && !ip.isEmpty() && checks.internetAvailable();
-                String status = different ? "本机在线账号或线路与所选不符，请核对账号"
-                        : current ? (ip.isEmpty() ? "未取得校园网侧 IP，请刷新" : Unicom.NO_INTERNET)
-                        : "未检测到本机登录";
-                boolean submitted = action == Action.LOGIN && !online;
+                String ip = session.ip;
+                boolean current = session.matches(account, line);
+                boolean occupied = !session.uid.isEmpty();
+                boolean online = occupied;
+                String status = session.notice(account, line);
+                if (current && line == 1 && (ip.isEmpty() || !checks.internetAvailable())) {
+                    online = false;
+                    status = ip.isEmpty() ? Unicom.UNKNOWN : Unicom.NO_INTERNET;
+                }
+                if (action != Action.LOGIN || (occupied && !current)) {
+                    String detail = selectedDetails(account, password, line, ip);
+                    showResult(status, detail, online, Notice.SILENT, current);
+                    return;
+                }
+                if (ip.isEmpty()) {
+                    showResult("未取得校园网侧 IP，请稍后重试", previous, false, Notice.ERROR, current);
+                    return;
+                }
+                boolean submitted = !online;
                 if (submitted) {
                     String reply = null;
                     try {
@@ -1046,30 +997,14 @@ public class MainActivity extends Activity {
                     current = online || Unicom.NO_INTERNET.equals(status);
                     if (!online && reply == null) status = "未收到认证响应，" + status;
                 }
-                String dashboard = "";
-                try {
-                    dashboard = queryUssFlow(account, password);
-                } catch (Exception ignored) {
-                    // USS provides details only. It never changes the verified network state.
-                }
-                Unicom.Plan plan = Unicom.parse(dashboard);
-                int marker = dashboard.lastIndexOf(ONLINE_LIST_MARKER);
-                String devices = marker < 0 ? "" : dashboard.substring(marker + ONLINE_LIST_MARKER.length());
-                String detail = plan.display(account);
-                if (online) {
-                    status = (submitted ? "登录成功" : action == Action.REFRESH ? "已刷新" : "当前账号已连接")
-                            + "：设备 IP " + ip;
-                    if (plan.matches(account) && !devices.isEmpty()) {
-                        String onlineText = "[]".equals(devices.trim()) ? "0 台" : formatOnlineStatus(parseFlow(devices), ip);
-                        detail += "\n当前在线：" + onlineText;
-                    }
-                }
-                showResult(status, detail, online, action == Action.DETECT ? Notice.SILENT
-                        : online ? Notice.SUCCESS : Notice.ERROR, current);
+                String detail = selectedDetails(account, password, line, ip);
+                if (online) status = Unicom.ONLINE;
+                boolean other = status.contains("切换账号请先点击注销按钮");
+                showResult(status, detail, online || other, online ? Notice.SUCCESS : Notice.ERROR, current);
             } catch (Exception ex) {
                 String error = action == Action.LOGOUT ? "注销请求异常：" + ex.getClass().getSimpleName()
-                        : "联通请求失败，请检查网络后重试";
-                showResult(error, previous, false, action == Action.DETECT ? Notice.SILENT : Notice.ERROR);
+                        : "请求失败，请检查网络后重试";
+                showResult(error, previous, action == Action.LOGOUT, action == Action.DETECT ? Notice.SILENT : Notice.ERROR);
             }
         }).start();
     }
@@ -1097,23 +1032,6 @@ public class MainActivity extends Activity {
                 + "&v=1873"
                 + "&lang=zh";
         return PORTAL_LOGIN + "?" + query;
-    }
-
-    private String buildLogoutUrl(String ip) throws Exception {
-        String query = "callback=dr1002"
-                + "&login_method=1"
-                + "&user_account=drcom"
-                + "&user_password=123"
-                + "&wlan_user_ip=" + enc(ip == null ? "" : ip)
-                + "&wlan_user_ipv6="
-                + "&wlan_vlan_id=0"
-                + "&wlan_user_mac=000000000000"
-                + "&wlan_ac_ip=" + enc(AC_IP)
-                + "&wlan_ac_name=" + enc(AC_NAME)
-                + "&jsVersion=4.1.3"
-                + "&v=1873"
-                + "&lang=zh";
-        return PORTAL_LOGOUT + "?" + query;
     }
 
     private String buildOnlineListUrl(String ip) throws Exception {
@@ -1609,7 +1527,7 @@ public class MainActivity extends Activity {
             ussWarning = "";
             String title = status;
             if (warning.contains("半小时")) {
-                title = (loggedIn ? "本机已联网" : status) + "，自助服务账号已锁定";
+                title = status + "\n自助服务账号已锁定";
             }
             statusView.setText(title);
             displayDetails(warning.isEmpty() ? flow : warning);

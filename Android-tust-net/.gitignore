@@ -1,0 +1,16 @@
+.gradle/
+.idea/
+build/
+manual-build/
+output/
+signing/
+local.properties
+*.apk
+*.aab
+*.keystore
+*.jks
+*.har
+*.log
+*.tmp
+app/build/
+captures/

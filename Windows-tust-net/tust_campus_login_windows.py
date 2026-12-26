@@ -1,4 +1,5 @@
 import json
+from dataclasses import dataclass
 import http.client
 import html
 import hashlib
@@ -21,11 +22,6 @@ from pathlib import Path
 from tkinter import ttk, messagebox
 from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
 from urllib.request import HTTPCookieProcessor, Request, build_opener
-
-try:
-    from PIL import Image, ImageGrab, ImageTk
-except Exception:
-    Image = ImageGrab = ImageTk = None
 
 
 PORTAL_HOSTS = ("http://10.10.102.50", "http://59.67.0.245")
@@ -148,6 +144,42 @@ def logout_failure(reply):
     msg = first_json_message(reply) or "网关未返回明确结果"
     msg = re.sub(r"(?i)(password|pwd|token|cookie)\s*[:=]\s*\S+", "[已隐藏]", msg)
     return f"注销未成功（{code}）：{trim_for_display(msg)}"
+
+
+ONLINE_TEXT = "当前账号已在线！"
+OFFLINE_TEXT = "当前未登录，请点击联网按钮！"
+LOGOUT_DONE = "已注销，请登录新账号！"
+SWITCH_TEXT = "已在线，切换账号请先点击注销按钮！"
+UNKNOWN_SESSION = "未能确认本机在线账号或联网方式，请刷新后重试"
+
+
+@dataclass(frozen=True)
+class PortalSession:
+    uid: str
+    ip: str
+
+    @property
+    def student(self):
+        return self.uid.strip().removeprefix(",0,").partition("@")[0]
+
+    @property
+    def operator(self):
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", self.student):
+            return None
+        domain = self.uid.strip().partition("@")[2].lower()
+        return {"": 0, "tust": 0, "unicom": 1, "cmcc": 2, "telecom": 3}.get(domain)
+
+    def matches(self, account, operator):
+        return self.operator == operator and self.student == PortalSession(account, "").student
+
+    def notice(self, account, operator):
+        if not self.uid:
+            return OFFLINE_TEXT if self.ip else UNKNOWN_SESSION
+        if self.operator is None:
+            return UNKNOWN_SESSION
+        if self.matches(account, operator):
+            return ONLINE_TEXT
+        return f"当前{self.student}（{OPERATORS[self.operator][0]}）{SWITCH_TEXT}"
 
 
 def unicom_student(account):
@@ -433,8 +465,8 @@ class UnicomWifi:
         for delay in (0.4, 0.7, 1.1):
             time.sleep(delay)
             uid, ip = self._portal_session("")
-            if uid and uid.lower() != expected:
-                return False, "网关显示其他账号或线路在线，请核对账号"
+            if uid and uid.lower().removeprefix(",0,") != expected:
+                return False, PortalSession(uid, ip).notice(unicom_student(expected), 1)
             if ip and ip != target:
                 return False, "网关地址已变化，请重新点击联网"
             if not uid or not ip:
@@ -445,47 +477,57 @@ class UnicomWifi:
             status = "网关显示本机在线，外网检测未通过，可刷新或重试联网"
         return False, status
 
-    def unicom(self, action, account, password=""):
+    def session(self, retry=False):
+        session = PortalSession(*self._portal_session(""))
+        if retry and not session.ip:
+            time.sleep(0.6)
+            session = PortalSession(*self._portal_session(""))
+        return session
+
+    def disconnect(self, session):
+        # Only use the freshly observed gateway session. USS lists can include other devices.
+        if not session.uid and session.ip:
+            return OFFLINE_TEXT, "等待登录结果", False
+        if session.operator is None or not session.ip:
+            return UNKNOWN_SESSION, "请重新检测后注销", bool(session.uid)
+        if session.operator == 1:
+            try:
+                self.get(self.unbind_url(session.ip, session.student), timeout=4)
+            except Exception:
+                pass  # Missing MAC bindings do not prevent a Radius logout.
+        try:
+            reply = self.get(self.logout_url(session.ip, session.operator))
+            if portal_success(reply, "注销成功"):
+                return session.student + LOGOUT_DONE, "等待登录结果", False
+            failure = logout_failure(reply)
+        except Exception as exc:
+            failure = "注销请求异常：" + type(exc).__name__
+        after = self.session(retry=True)
+        if after.uid and after.operator is not None:
+            state = f"当前{after.student}（{OPERATORS[after.operator][0]}）仍在线"
+        else:
+            state = after.notice("", -1)
+        return f"{failure}，{state}", "请核对网关状态", bool(after.uid or not after.ip)
+
+    def login(self, account, password):
         account = unicom_student(account)
         if not account:
             return "请填写学号", "等待查询", False
         local_ip = get_route_ipv4(portal_hostname(PORTAL_HOST))
-        uid, ip = self._portal_session("")
-        if action in ("login", "logout") and not ip:
-            time.sleep(0.6)
-            uid, ip = self._portal_session("")
+        session = self.session(retry=True)
+        ip = session.ip
         expected = (account + "@unicom").lower()
-        current = uid.lower() == expected
-        if action in ("login", "logout"):
-            if uid and not current:
-                return "本机在线账号或线路与所选不符，请核对后操作", "请核对学号及联网方式", False
-            if not ip:
-                return "未取得校园网侧 IP，请稍后重试", "请检查路由器或 WiFi 连接", False
-        if action == "logout":
-            if current:
-                try:
-                    self.get(self.unbind_url(ip, account), timeout=4)
-                except Exception:
-                    pass  # The Radius logout is independent of MAC binding.
-            try:
-                reply = self.get(self.logout_url(ip, 1))
-                if portal_success(reply, "注销成功"):
-                    return "已注销", "等待登录结果", False
-                failure = logout_failure(reply)
-            except Exception as exc:
-                failure = "注销请求异常：" + type(exc).__name__
-            after_uid, after_ip = self._portal_session("")
-            active = (after_uid.lower() == expected and after_ip == ip
-                      and self._internet_available(local_ip))
-            state = "复查仍在线" if active else "未确认本机联网，可直接重试联网"
-            return f"{failure}，{state}", f"本次注销 IP：{ip}", active
-
+        current = session.matches(account, 1)
+        if session.uid and not current:
+            return session.notice(account, 1), self.plan_detail(account, password), True
+        if not ip:
+            return "未取得校园网侧 IP，请稍后重试", "请检查路由器或 WiFi 连接", False
         active = bool(current and ip and self._internet_available(local_ip))
         problem_status = ""
         if current and not active:
             problem_status = ("网关显示本机在线，外网检测未通过，可刷新或重试联网"
                               if ip else "未取得校园网侧 IP，请刷新")
-        submitted = action == "login" and not active
+        submitted = not active
         if submitted:
             try:
                 reply = self.get(self.login_url(ip, account, password, 1))
@@ -498,6 +540,10 @@ class UnicomWifi:
             if not active and reply is None:
                 problem_status = "未收到认证响应，" + problem_status
 
+        detail = self.plan_detail(account, password)
+        return (ONLINE_TEXT if active else problem_status or OFFLINE_TEXT), detail, active or SWITCH_TEXT in problem_status
+
+    def plan_detail(self, account, password):
         dashboard = ""
         problem = ""
         if password:
@@ -512,14 +558,7 @@ class UnicomWifi:
             detail = f"账号：{account}\n自助服务：{self.guard.last_warning}"
         elif problem and not dashboard:
             detail = f"账号：{account}\n状态：未知\n查询提示：{problem}"
-        if uid and not current:
-            return "本机在线账号或线路与所选不符，请核对学号和联网方式", detail, False
-        if active:
-            title = "登录成功" if submitted else "当前账号已连接"
-            if action == "refresh":
-                title = "套餐已刷新" if dashboard and not problem else "本机已连接，套餐查询未完成"
-            return f"{title}：设备 IP {ip}", detail, True
-        return problem_status or "未检测到本机登录", detail, False
+        return detail
 
 
 class CampusClient:
@@ -831,9 +870,14 @@ class CampusClient:
         return config + "\n" + user_info
 
     def login(self, account, password, operator_index, mode="auto"):
-        if mode == "wifi" and operator_index == 1:
-            return self.wifi.unicom("login", account, password)
-        return self._original_login(account, password, operator_index, mode)
+        if mode != "wired":
+            account = PortalSession(account, "").student
+            if operator_index == 1:
+                return self.wifi.login(account, password)
+        status, detail, active = self._original_login(account, password, operator_index, mode)
+        if mode == "wifi" and active and not status.endswith(SWITCH_TEXT) and status != UNKNOWN_SESSION:
+            status = ONLINE_TEXT
+        return status, detail, active
 
     def _original_login(self, account, password, operator_index, mode="auto"):
         diag_log("LOGIN start", mode=mode, account="<account>", operator_index=operator_index, operator=OPERATORS[operator_index][0])
@@ -841,12 +885,19 @@ class CampusClient:
         diag_log("LOGIN selected portal", mode=mode, portal_host=self.portal_host, ip=ip, drcom=self.is_drcom_portal())
         if self.is_drcom_portal():
             return self.drcom_login(account, password, ip)
+        if mode == "wifi":
+            session = self.wifi.session()
+            if session.uid:
+                return (session.notice(account, operator_index),
+                        self._selected_detail(account, password, operator_index, session.ip), True)
+            ip = session.ip or ip
         source = ""
-        try:
-            source = self.get(self.portal_url(ip), timeout=8)
-        except Exception:
-            pass
-        if contains_any(source, "\u6ce8\u9500\u9875", "olflow="):
+        if mode != "wifi":
+            try:
+                source = self.get(self.portal_url(ip), timeout=8)
+            except Exception:
+                pass
+        if contains_any(source, "注销页", "olflow="):
             diag_log("EPORTAL already connected by portal page", ip=ip, flow=parse_flow(source), current_account=is_current_account(source, account), body=response_summary(source))
             return "\u5f53\u524d\u8bbe\u5907\u5df2\u8fde\u63a5", format_flow(parse_flow(source), source, local_ip=ip), True
 
@@ -916,101 +967,103 @@ class CampusClient:
         return "登录请求已发送，但未检测到在线状态", format_flow(parse_flow(flow_source), flow_source, local_ip=ip), False
 
     def refresh(self, account, password, operator_index=0, mode="auto"):
-        if mode != "wired" and operator_index == 1:
-            return self.wifi.unicom("refresh", account, password)
-        return self._original_refresh(account, password)
+        if mode == "wired":
+            return self._original_refresh(account, password)
+        return self._inspect(account, password, operator_index)
 
     def _original_refresh(self, account, password):
-        ip = self.select_campus_network("auto")
-        flow_source = ""
-        if self.is_drcom_portal():
-            try:
-                status = self.get(self.drcom_status_url(), timeout=6)
-                flow_source += status
-                ip = extract_drcom_ipv4(status) or ip
-            except Exception:
-                pass
-        try:
-            flow_source += self.get(self.portal_url(ip), timeout=8)
-        except Exception:
-            pass
-        flow_source += self.safe_extra_flow(ip, account, password)
-        if account and is_current_account(flow_source, account):
-            return "\u6d41\u91cf\u5df2\u5237\u65b0", format_flow(parse_flow(flow_source), flow_source, local_ip=ip), True
-        return "\u5df2\u8fde\u63a5\u6821\u56ed\u7f51\uff0c\u4f46\u4e0d\u662f\u5f53\u524d\u5b66\u53f7", format_flow(parse_flow(flow_source), flow_source, local_ip=ip), False
+        # Wired login uses the plain campus account regardless of the WiFi selector.
+        return self._inspect(account, password, 0)
 
     def logout(self, account="", operator_index=0, mode="auto"):
-        if mode != "wired" and operator_index == 1:
-            return self.wifi.unicom("logout", account)
-        return self._original_logout(account)
+        if mode == "wired":
+            return self._original_logout(account)
+        session = self.wifi.session(retry=True)
+        if not session.uid and not session.ip and mode == "auto":
+            wired = self._wired_session()
+            if wired.uid and wired.operator is not None:
+                return self._disconnect_drcom()
+        return self.wifi.disconnect(session)
 
     def _original_logout(self, account=""):
-        ip = self.select_campus_network("auto")
+        self.select_campus_network("wired")
         if self.is_drcom_portal():
-            status = ""
-            mac = "000000000000"
-            try:
-                status = self.get(self.drcom_status_url(), timeout=6)
-                ip = extract_drcom_ipv4(status) or ip
-                mac = extract_drcom_mac(status) or mac
-            except Exception as exc:
-                diag_log("DRCOM logout precheck failed", error=safe_error_message(exc))
-            try:
-                self.get(self.drcom_mac_unbind_url(ip, account or extract_drcom_uid(status), mac), timeout=8)
-            except Exception as exc:
-                diag_log("DRCOM mac unbind failed", error=safe_error_message(exc))
-            result = self.get(self.drcom_logout_url(), timeout=10)
-            if is_drcom_logout_success(result):
-                return "\u5df2\u6ce8\u9500", "\u6d41\u91cf\uff1a\u7b49\u5f85\u767b\u5f55\u7ed3\u679c", False
-            return "\u6ce8\u9500\u8bf7\u6c42\u5df2\u53d1\u9001\uff1a" + trim_for_display(result), "\u6d41\u91cf\uff1a\u7b49\u5f85\u767b\u5f55\u7ed3\u679c", False
-        result = self.get(self.logout_url(ip), timeout=10)
-        if contains_any(result, "\u6ce8\u9500\u6210\u529f", "logout", '"result":"1"', "\u4e0a\u7f51\u767b\u5f55\u9875"):
-            return "\u5df2\u6ce8\u9500", "\u6d41\u91cf\uff1a\u7b49\u5f85\u767b\u5f55\u7ed3\u679c", False
-        return "\u6ce8\u9500\u8bf7\u6c42\u5df2\u53d1\u9001\uff1a" + trim_for_display(result), "\u6d41\u91cf\uff1a\u7b49\u5f85\u767b\u5f55\u7ed3\u679c", False
+            return self._disconnect_drcom()
+        return self.wifi.disconnect(self.wifi.session(retry=True))
+
+    def _disconnect_drcom(self):
+        self.portal_host = PORTAL_HOSTS[1]
+        try:
+            status = self.get(self.drcom_status_url(), timeout=6)
+        except Exception:
+            return UNKNOWN_SESSION, "请重新检测后注销", True
+        live = PortalSession(extract_drcom_uid(status), extract_drcom_ipv4(status))
+        if live.operator is None or not live.ip:
+            return UNKNOWN_SESSION, "请重新检测后注销", True
+        mac = extract_drcom_mac(status) or "000000000000"
+        try:
+            self.get(self.drcom_mac_unbind_url(live.ip, live.uid, mac), timeout=8)
+        except Exception as exc:
+            diag_log("DRCOM mac unbind failed", error=safe_error_message(exc))
+        try:
+            reply = self.get(self.drcom_logout_url(), timeout=10)
+            if is_drcom_logout_success(reply):
+                return live.student + LOGOUT_DONE, "等待登录结果", False
+            failure = logout_failure(reply)
+        except Exception as exc:
+            failure = "注销请求异常：" + type(exc).__name__
+        after = self._wired_session()
+        return failure, after.notice("", -1), bool(after.uid or not after.ip)
 
     def detect(self, account, password, operator_index=0, mode="auto"):
-        if mode != "wired" and operator_index == 1:
-            return self.wifi.unicom("detect", account, password)
-        if not password:
-            return "请填写密码后查询", "等待查询", False
         if mode == "wired":
-            return self._original_detect(account, password)
-        ip = get_local_ipv4()
-        uid, ip = self.wifi._portal_session(ip)
-        suffix = OPERATORS[operator_index][1]
-        student = account.removesuffix(suffix or "@tust")
-        expected = {student + suffix} if suffix else {student, student + "@tust"}
-        if not uid:
-            return self._original_detect(student, password)
+            return self._inspect(account, password, 0)
+        return self._inspect(account, password, operator_index)
+
+    def _wired_session(self):
+        # Read-only fallback for the wired Dr.COM portal after restarting the app.
+        original = self.portal_host
         try:
+            self.portal_host = PORTAL_HOSTS[1]
+            data = self.get(self.drcom_status_url(), timeout=3)
+            return PortalSession(extract_drcom_uid(data).strip(), extract_drcom_ipv4(data))
+        except Exception:
+            return PortalSession("", "")
+        finally:
+            self.portal_host = original
+
+    def _selected_detail(self, account, password, operator, ip):
+        student = PortalSession(account, "").student
+        if not student or not password:
+            return "请填写学号和密码"
+        if operator == 1:
+            return self.wifi.plan_detail(student, password)
+        try:
+            # Never merge another user's portal traffic into the selected USS dashboard.
             source = self.query_uss_flow(student, password)
             owner = parse_plan(source).get("账号", "")
-            valid = owner in expected if owner else is_current_account(source, student)
-            detail = format_flow(parse_flow(source), source, local_ip=ip) if valid else "未取得所选账号的流量信息"
+            valid = (owner in {student, student + (OPERATORS[operator][1] or "@tust")}
+                     if owner else is_current_account(source, student))
+            if valid:
+                return format_flow(parse_flow(source), source, local_ip=ip)
+            return "未取得所选账号的流量信息"
         except Exception:
-            detail = "流量信息暂不可用"
-        if uid.lower() not in {item.lower() for item in expected}:
-            return "本机已有其他账号或线路在线，请先注销", detail, False
-        return f"当前账号已连接：设备 IP {ip}", detail, True
+            return "流量信息暂不可用"
 
-    def _original_detect(self, account, password):
-        try:
-            ip = get_route_ipv4(portal_hostname(USS_HOSTS[0]))
-        except Exception:
-            ip = get_local_ipv4()
-        try:
-            flow_source, online_ips = self.query_uss_online_state(account, password)
-        except Exception as exc:
-            diag_log("USS detect failed", error=safe_error_message(exc), raw_error=repr(exc))
-            return f"\u672a\u767b\u5f55\uff1a\u8bbe\u5907 IP {ip}", "\u6d41\u91cf\uff1a\u7b49\u5f85\u767b\u5f55\u7ed3\u679c", False
-        online_ips = dedupe_preserve_order(online_ips)
-        other_ips = [item for item in online_ips if item != ip]
-        flow = format_flow(parse_flow(flow_source), flow_source, local_ip=ip)
-        if ip in online_ips:
-            return f"\u5f53\u524d\u8d26\u53f7\u5df2\u8fde\u63a5\uff1a\u8bbe\u5907 IP {ip}", flow, True
-        if other_ips:
-            return f"\u672a\u767b\u5f55\uff1a\u672c\u673a IP {ip}\uff0c\u8be5\u8d26\u53f7\u6709\u5176\u4ed6\u8bbe\u5907\u5728\u7ebf", flow, False
-        return f"\u672a\u767b\u5f55\uff1a\u8bbe\u5907 IP {ip}", flow, False
+    def _inspect(self, account, password, operator):
+        session = self.wifi.session()
+        wired = False
+        if not session.uid and not session.ip:
+            session = self._wired_session()
+            wired = True
+        status = session.notice(account, operator)
+        online = bool(session.uid)
+        if not wired and session.matches(account, 1) and operator == 1:
+            online = bool(session.ip and self.wifi._internet_available(get_route_ipv4(portal_hostname(PORTAL_HOST))))
+            if not online:
+                status = "网关显示本机在线，外网检测未通过，可刷新或重试联网"
+        detail = self._selected_detail(account, password, operator, session.ip)
+        return status, detail, online
 
     def safe_extra_flow(self, ip, account, password):
         parts = []
@@ -1038,30 +1091,117 @@ class CampusClient:
 
 
 
-UI_BG = "#F5FAFD"
+UI_BG = "#F2F6FA"
 CARD_BG = "#FFFFFF"
-TEXT = "#0F172A"
-MUTED = "#64748B"
-BORDER = "#D7E2EA"
-PRIMARY = "#008C95"
-PRIMARY_HOVER = "#007B86"
-BLUE = "#2563EB"
-BLUE_HOVER = "#1D4ED8"
-SOFT_BLUE = "#EFF6FF"
-SOFT_CYAN = "#E0F7FA"
-WARNING = "#F59E0B"
+TEXT = "#152C41"
+MUTED = "#51667C"
+BORDER = "#D9E3ED"
+PRIMARY = "#007F7B"
+PRIMARY_HOVER = "#006864"
+SOFT = "#E1F5F1"
+FIELD = "#F8FAFC"
+REPOSITORY = "https://github.com/gethub-15/TUST-Campus-Network-Auto-Login----Android-and-Windows-"
+FONT = "Microsoft YaHei UI"
 
 
-def _widget_bg(widget, fallback=UI_BG):
-    try:
-        return widget.cget("bg")
-    except Exception:
-        return fallback
+def work_area():
+    """Use the usable desktop, excluding the taskbar and docked toolbars."""
+    from ctypes.wintypes import RECT
+
+    area = RECT()
+    if sys.platform == "win32" and ctypes.windll.user32.SystemParametersInfoW(48, 0, ctypes.byref(area), 0):
+        return area.left, area.top, area.right - area.left, area.bottom - area.top
+    root = tk._default_root
+    return 0, 0, root.winfo_screenwidth(), root.winfo_screenheight()
+
+
+def campus_banner(master, width):
+    """Render the bundled JPEG at display DPI via Windows GDI+, without Pillow."""
+    from contextlib import ExitStack
+    from ctypes import byref, c_int, c_uint, c_void_p
+
+    class StartupInput(ctypes.Structure):
+        _fields_ = [("version", c_uint), ("callback", c_void_p), ("no_thread", c_int), ("no_codecs", c_int)]
+
+    def check(status):
+        if status:
+            raise OSError(f"Banner renderer returned {status}")
+
+    # GDI+ uses DWORD-aligned scan lines. Tk's native PPM format uses RGB.
+    gdi = ctypes.WinDLL("gdiplus")
+    token, photo, surface, graphics = (c_void_p() for _ in range(4))
+    width = max(4, round(width / 4) * 4)
+    with ExitStack() as release:
+        check(gdi.GdiplusStartup(byref(token), byref(StartupInput(1)), None))
+        release.callback(gdi.GdiplusShutdown, token)
+        check(gdi.GdipLoadImageFromFile(str(resource_path("assets/desktop/campus.jpg")), byref(photo)))
+        release.callback(gdi.GdipDisposeImage, photo)
+        w, h = c_uint(), c_uint()
+        check(gdi.GdipGetImageWidth(photo, byref(w)))
+        check(gdi.GdipGetImageHeight(photo, byref(h)))
+        height = max(1, round(width * h.value / w.value))
+        buf = ctypes.create_string_buffer(width * height * 3)
+        check(gdi.GdipCreateBitmapFromScan0(width, height, width * 3, 0x21808, buf, byref(surface)))
+        release.callback(gdi.GdipDisposeImage, surface)
+        check(gdi.GdipGetImageGraphicsContext(surface, byref(graphics)))
+        try:
+            check(gdi.GdipSetInterpolationMode(graphics, 7))  # HighQualityBicubic
+            check(gdi.GdipSetPixelOffsetMode(graphics, 4))
+            check(gdi.GdipGraphicsClear(graphics, 0xFFF2F6FA))
+            check(gdi.GdipDrawImageRectI(graphics, photo, 0, 0, width, height))
+        finally:
+            gdi.GdipDeleteGraphics(graphics)
+        rgb = bytearray(buf.raw)
+        rgb[0::3], rgb[2::3] = rgb[2::3], rgb[0::3]
+        data = f"P6\n{width} {height}\n255\n".encode("ascii") + rgb
+        return tk.PhotoImage(master=master, data=data, format="PPM")
+
+
+def rounded(canvas, x, y, right, bottom, r, fill, outline="", width=1, tags=()):
+    """Nine-slice surface. Cache only the DPI-scaled corners, not whole windows."""
+    x, y, right, bottom = map(round, (x, y, right, bottom))
+    r = min(round(r), (right - x) // 2, (bottom - y) // 2)
+    if r < 1:
+        return
+    edge = outline or fill
+    root = canvas.winfo_toplevel()
+    bg = canvas["bg"]
+    key = (bg, fill, edge, r, width)
+    if key not in root.corner_cache:
+
+        def rgb(hex_value):
+            return tuple(bytes.fromhex(hex_value[1:]))
+
+        def pixel(distance):
+            t = max(0.0, min(1.0, distance - r + 0.5))
+            u = max(0.0, min(1.0, distance - r + 0.5 + width))
+            return "#%02x%02x%02x" % tuple(
+                round(t * b + (1 - t) * (u * e + (1 - u) * f)) for b, e, f in palette
+            )
+
+        palette = tuple(zip(rgb(bg), rgb(edge), rgb(fill)))
+        rows = [[pixel(((i + 0.5 - r) ** 2 + (j + 0.5 - r) ** 2) ** 0.5) for i in range(r)] for j in range(r)]
+        corners = []
+        for dy in (1, -1):
+            for dx in (1, -1):
+                photo = tk.PhotoImage(master=root, width=r, height=r)
+                photo.put(" ".join("{" + " ".join(row[::dx]) + "}" for row in rows[::dy]))
+                corners.append(photo)
+        root.corner_cache[key] = corners
+    canvas.create_rectangle(x, y, right, bottom, fill=edge, outline="", tags=tags)
+    if edge != fill:
+        canvas.create_rectangle(
+            x + width, y + width, right - width, bottom - width, fill=fill, outline="", tags=tags
+        )
+    for (cx, cy), img in zip(
+        ((x, y), (right - r, y), (x, bottom - r), (right - r, bottom - r)), root.corner_cache[key]
+    ):
+        canvas.create_image(cx, cy, image=img, anchor="nw", tags=tags)
 
 
 class RoundedCanvas(tk.Canvas):
-    def __init__(self, parent, radius=16, fill=CARD_BG, outline=BORDER, width=1, **kwargs):
-        super().__init__(parent, highlightthickness=0, bd=0, bg=_widget_bg(parent), **kwargs)
+    def __init__(self, parent, radius=12, fill=CARD_BG, outline=BORDER, width=1, **kwargs):
+        super().__init__(parent, highlightthickness=0, bd=0, bg=parent["bg"], width=1, **kwargs)
         self.radius = radius
         self.fill = fill
         self.outline = outline
@@ -1070,46 +1210,59 @@ class RoundedCanvas(tk.Canvas):
 
     def _redraw(self, event=None):
         self.delete("shape")
-        w = max(2, self.winfo_width())
-        h = max(2, self.winfo_height())
-        self.round_rect(1, 1, w - 2, h - 2, self.radius,
-                        fill=self.fill, outline=self.outline,
-                        width=self.outline_width, tags="shape")
+        rounded(
+            self,
+            1,
+            1,
+            self.winfo_width() - 2,
+            self.winfo_height() - 2,
+            self.radius,
+            fill=self.fill,
+            outline=self.outline,
+            width=self.outline_width,
+            tags="shape",
+        )
         self.tag_lower("shape")
-
-    def round_rect(self, x1, y1, x2, y2, r, **kwargs):
-        points = [
-            x1+r, y1, x2-r, y1, x2, y1, x2, y1+r,
-            x2, y2-r, x2, y2, x2-r, y2, x1+r, y2,
-            x1, y2, x1, y2-r, x1, y1+r, x1, y1,
-        ]
-        return self.create_polygon(points, smooth=True, **kwargs)
 
 
 class RoundButton(tk.Canvas):
-    def __init__(self, parent, text, command, bg, fg, hover=None,
-                 outline=None, radius=12, height=48, font_size=14, icon=None):
-        super().__init__(parent, height=height, highlightthickness=0, bd=0,
-                         bg=_widget_bg(parent), cursor="hand2")
-        self.text = text
-        self.command = command
-        self.default_bg = bg
-        self.default_fg = fg
-        self.hover = hover or bg
-        self.outline = outline or bg
-        self.radius = radius
-        self.height = height
-        self.font_size = font_size
-        self.icon = icon
-        self.enabled = True
-        self.hovered = False
-        self.bind("<Configure>", lambda event: self.draw())
-        self.bind("<Button-1>", self._click)
-        self.bind("<Return>", self._click)
-        self.bind("<space>", self._click)
-        self.bind("<Enter>", lambda event: self._set_hover(True))
-        self.bind("<Leave>", lambda event: self._set_hover(False))
-        self.configure(takefocus=1)
+    def __init__(
+        self,
+        parent,
+        text,
+        command,
+        bg,
+        fg,
+        hover=None,
+        outline=None,
+        height=42,
+        font_size=14,
+        icon=None,
+        width=1,
+        bold=True,
+    ):
+        self.ui = parent.winfo_toplevel()
+        self.p = self.ui.px
+        super().__init__(
+            parent,
+            height=self.p(height),
+            width=self.p(width),
+            bd=0,
+            highlightthickness=0,
+            bg=parent["bg"],
+            cursor="hand2",
+            takefocus=True,
+        )
+        self.text, self.command, self.icon = text, command, icon
+        self.default_bg, self.default_fg, self.hover = bg, fg, hover or bg
+        self.outline, self.enabled, self.hovered = outline, True, False
+        self.font = tkfont.Font(family=FONT, size=-self.p(font_size), weight="bold" if bold else "normal")
+        for key in ("<Configure>", "<FocusIn>", "<FocusOut>"):
+            self.bind(key, self.draw)
+        for key in ("<Button-1>", "<Return>", "<space>"):
+            self.bind(key, self._click)
+        self.bind("<Enter>", lambda e: self._set_hover(True))
+        self.bind("<Leave>", lambda e: self._set_hover(False))
 
     def _set_hover(self, hovered):
         self.hovered = hovered
@@ -1129,214 +1282,150 @@ class RoundButton(tk.Canvas):
         self.text = text
         self.draw()
 
-    def draw(self):
+    def draw(self, event=None):
         self.delete("all")
-        w = max(2, self.winfo_width())
-        h = max(2, self.winfo_height())
-        fill = "#CBD5E1" if not self.enabled else (self.hover if self.hovered else self.default_bg)
-        outline = "#CBD5E1" if not self.enabled else self.outline
-        fg = "#64748B" if not self.enabled else self.default_fg
-        self.round_rect(1, 1, w - 1, h - 1, self.radius, fill=fill, outline=outline, width=1.4)
-        font = ("Microsoft YaHei UI", self.font_size, "bold")
-        text_x = w / 2
-        if self.icon:
-            text_w = tkfont.Font(font=font).measure(self.text)
-            icon_w = 34 if self.icon == "wifi" else 30
-            gap = 12
-            group_w = icon_w + gap + text_w
-            icon_x = w / 2 - group_w / 2 + icon_w / 2
-            text_x = w / 2 - group_w / 2 + icon_w + gap + text_w / 2
-            self._draw_icon(icon_x, h / 2, fg)
-        self.create_text(text_x, h/2, text=self.text, fill=fg,
-                         font=font)
-
-    def _draw_icon(self, x, y, color):
-        if self.icon == "wifi":
-            self.create_arc(x - 20, y - 18, x + 20, y + 20, start=35, extent=110,
-                            style="arc", outline=color, width=3)
-            self.create_arc(x - 13, y - 9, x + 13, y + 16, start=35, extent=110,
-                            style="arc", outline=color, width=3)
-            self.create_arc(x - 6, y, x + 6, y + 12, start=35, extent=110,
-                            style="arc", outline=color, width=3)
-            self.create_oval(x - 2.5, y + 12, x + 2.5, y + 17, fill=color, outline=color)
-        elif self.icon == "user":
-            self.create_oval(x - 5, y - 12, x + 5, y - 2, fill=color, outline=color)
-            self.create_polygon(x - 11, y + 12, x + 11, y + 12, x + 8, y, x - 8, y,
-                                fill=color, outline=color)
-        elif self.icon == "refresh":
-            self.create_arc(x - 11, y - 11, x + 11, y + 11, start=35, extent=280,
-                            style="arc", outline=color, width=3)
-            self.create_line(x + 10, y - 10, x + 16, y - 10, x + 14, y - 4,
-                             fill=color, width=3, capstyle="round", joinstyle="round")
-
-    def round_rect(self, x1, y1, x2, y2, r, **kwargs):
-        points = [
-            x1+r, y1, x2-r, y1, x2, y1, x2, y1+r,
-            x2, y2-r, x2, y2, x2-r, y2, x1+r, y2,
-            x1, y2, x1, y2-r, x1, y1+r, x1, y1,
-        ]
-        return self.create_polygon(points, smooth=True, **kwargs)
+        p = self.p
+        w, h = self.winfo_width(), self.winfo_height()
+        active = self.enabled and self.hovered
+        fill = (self.hover if active else self.default_bg) if self.enabled else "#EFF3F7"
+        fg = self.default_fg if self.enabled else "#708196"
+        edge = self.outline if self.enabled else None
+        if not self.enabled and self.text == "网络已连接":
+            fill, fg = SOFT, PRIMARY_HOVER
+        if self.focus_get() is self:
+            edge = "#1299BD"
+        rounded(self, 1, 1, w - 2, h - 2, p(10), fill=fill, outline=edge or fill, width=p(1))
+        mid = w / 2
+        if self.icon and self.enabled:
+            img = self.ui.images[self.icon]
+            tw = self.font.measure(self.text)
+            gap = p(7) if self.text else 0
+            if tw + img.width() + gap + 6 <= w:
+                self.create_image((w - tw - gap) / 2, h / 2, image=img)
+                mid += (img.width() + gap) / 2
+        self.create_text(mid, h / 2, text=self.text, fill=fg, font=self.font)
 
 
-class VectorIcon(tk.Canvas):
-    def __init__(self, parent, kind, size=24, color=PRIMARY, bg=None):
-        super().__init__(parent, width=size, height=size, bg=bg or _widget_bg(parent),
-                         highlightthickness=0, bd=0)
-        self.kind = kind
-        self.size = size
-        self.color = color
-        self.bind("<Configure>", lambda event: self.draw())
-        self.draw()
-
-    def draw(self):
-        self.delete("all")
-        s = min(self.winfo_width() or self.size, self.winfo_height() or self.size)
-        c = self.color
-        if self.kind == "user":
-            self.create_oval(.34*s, .10*s, .66*s, .42*s, fill=c, outline=c)
-            self.create_polygon(.16*s, .88*s, .84*s, .88*s, .74*s, .50*s, .26*s, .50*s,
-                                fill=c, outline=c)
-        elif self.kind == "lock":
-            self.create_arc(.26*s, .12*s, .74*s, .62*s, start=0, extent=180,
-                            style="arc", outline=c, width=max(2, int(.09*s)))
-            self.create_rectangle(.18*s, .45*s, .82*s, .88*s, fill=c, outline=c)
-            self.create_oval(.46*s, .62*s, .54*s, .70*s, fill="#FFFFFF", outline="#FFFFFF")
-            self.create_rectangle(.485*s, .68*s, .515*s, .78*s, fill="#FFFFFF", outline="#FFFFFF")
-        elif self.kind == "globe":
-            w = max(2, int(.08*s))
-            self.create_oval(.14*s, .14*s, .86*s, .86*s, outline=c, width=w)
-            self.create_line(.14*s, .50*s, .86*s, .50*s, fill=c, width=w)
-            self.create_arc(.30*s, .14*s, .70*s, .86*s, start=90, extent=180,
-                            style="arc", outline=c, width=w)
-            self.create_arc(.30*s, .14*s, .70*s, .86*s, start=-90, extent=180,
-                            style="arc", outline=c, width=w)
-        elif self.kind == "warning":
-            self.create_oval(1, 1, s-1, s-1, fill=WARNING, outline=WARNING)
-            self.create_rectangle(.46*s, .22*s, .54*s, .62*s, fill="#FFFFFF", outline="#FFFFFF")
-            self.create_oval(.45*s, .72*s, .55*s, .82*s, fill="#FFFFFF", outline="#FFFFFF")
-        elif self.kind == "flow":
-            self.create_oval(1, 1, s-1, s-1, fill=BLUE, outline=BLUE)
-            self.create_polygon(.50*s, .16*s, .72*s, .52*s, .61*s, .78*s,
-                                .39*s, .78*s, .28*s, .52*s, fill="#FFFFFF", outline="#FFFFFF")
-        elif self.kind == "notice":
-            self.create_oval(2, 2, s-2, s-2, fill="#FFF2D8", outline="#FFF2D8")
-            self.create_rectangle(.46*s, .22*s, .54*s, .62*s, fill=WARNING, outline=WARNING)
-            self.create_oval(.44*s, .72*s, .56*s, .84*s, fill=WARNING, outline=WARNING)
-        elif self.kind == "exit":
-            self.create_oval(2, 2, s-2, s-2, fill="#E1F7FA", outline="#E1F7FA")
-            self.create_rectangle(.22*s, .24*s, .48*s, .78*s, fill=PRIMARY, outline=PRIMARY)
-            self.create_oval(.38*s, .50*s, .43*s, .55*s, fill="#FFFFFF", outline="#FFFFFF")
-            self.create_line(.52*s, .50*s, .78*s, .50*s, fill=PRIMARY, width=max(3, int(.07*s)))
-            self.create_polygon(.78*s, .50*s, .64*s, .38*s, .64*s, .62*s,
-                                fill=PRIMARY, outline=PRIMARY)
-
-
-class EyeButton(tk.Canvas):
-    def __init__(self, parent, command, open_image=None, closed_image=None):
-        super().__init__(parent, width=50, height=46, bg="#FBFDFF", highlightthickness=0,
-                         bd=0, cursor="hand2")
-        self.command = command
-        self.visible = False
-        self.open_image = open_image
-        self.closed_image = closed_image
-        self.bind("<Button-1>", self._click)
-        self.bind("<Return>", self._click)
-        self.bind("<space>", self._click)
-        self.configure(takefocus=1)
-        self.draw()
-
-    def _click(self, event=None):
-        if self.command:
-            self.command()
-        return "break"
-
-    def set_visible(self, visible):
-        self.visible = bool(visible)
-        self.draw()
-
-    def draw(self):
-        self.delete("all")
-        image = self.open_image if self.visible else self.closed_image
-        if image:
-            self.create_image(25, 23, image=image, anchor="center")
-            return
-        c = "#001B3A"
-        self.create_oval(10, 13, 40, 33, outline=c, width=2)
-        self.create_oval(19, 15, 31, 31, outline=c, width=2)
-        self.create_oval(23, 19, 27, 23, fill=c, outline=c)
-        if not self.visible:
-            self.create_line(13, 34, 39, 12, fill=c, width=2, capstyle="round")
-
-
-class DropArrowButton(tk.Canvas):
+class DropArrowButton(RoundButton):
     def __init__(self, parent, command):
-        super().__init__(parent, width=40, height=44, bg="#FBFDFF", highlightthickness=0,
-                         bd=0, cursor="hand2")
-        self.command = command
-        self.expanded = False
-        self.bind("<Button-1>", self._click)
-        self.bind("<Return>", self._click)
-        self.bind("<space>", self._click)
-        self.configure(takefocus=1)
-        self.draw()
-
-    def _click(self, event=None):
-        if self.command:
-            self.command()
-        return "break"
+        super().__init__(parent, "", command, FIELD, TEXT, "#E5EFF4", icon="down", height=32)
+        self.configure(width=max(40, self.p(32)), bg=FIELD)
 
     def set_expanded(self, expanded):
-        self.expanded = bool(expanded)
+        self.icon = "up" if expanded else "down"
         self.draw()
 
-    def draw(self):
-        self.delete("all")
-        c = PRIMARY
-        if self.expanded:
-            points = (20, 15, 10, 29, 30, 29)
-        else:
-            points = (10, 16, 30, 16, 20, 30)
-        self.create_polygon(points, fill=c, outline=c)
+
+class EyeButton(RoundButton):
+    def __init__(self, parent, command):
+        super().__init__(parent, "", command, FIELD, TEXT, "#E5EFF4", icon="hidden", height=32, width=36)
+        self.configure(bg=FIELD)
+
+    def set_visible(self, visible):
+        self.icon = "eye" if visible else "hidden"
+        self.draw()
 
 
-class ToggleCheck(tk.Canvas):
+class ToggleCheck(RoundButton):
     def __init__(self, parent, variable, text):
-        super().__init__(parent, height=38, highlightthickness=0, bd=0,
-                         bg=_widget_bg(parent), cursor="hand2")
         self.variable = variable
-        self.text = text
-        self.configure(takefocus=1)
-        self.bind("<Configure>", lambda event: self.draw())
-        self.bind("<Button-1>", self.toggle)
-        self.bind("<space>", self.toggle)
-        self.bind("<Return>", self.toggle)
+        super().__init__(
+            parent, text, self.toggle, CARD_BG, TEXT, width=192, height=29, font_size=13, bold=False
+        )
 
-    def toggle(self, event=None):
+    def toggle(self):
         self.variable.set(not self.variable.get())
         self.draw()
+
+    def draw(self, event=None):
+        self.delete("all")
+        p = self.p
+        selected = self.variable.get()
+        side = p(17)
+        y = self.winfo_height() / 2
+        rounded(
+            self,
+            2,
+            y - side / 2,
+            2 + side,
+            y + side / 2,
+            p(4),
+            fill=PRIMARY if selected else CARD_BG,
+            outline=PRIMARY if selected else "#8DA2B6",
+        )
+        if selected:
+            self.create_image(2 + side / 2, y, image=self.ui.images["check"])
+        self.create_text(
+            p(27),
+            y,
+            anchor="w",
+            text=self.text,
+            font=self.font,
+            fill=PRIMARY if self.focus_get() is self or self.hovered else MUTED,
+        )
+
+
+class OperatorBar(tk.Canvas):
+    """Four visible choices; programmatic changes do not submit another query."""
+
+    def __init__(self, parent, variable):
+        self.ui = parent.winfo_toplevel()
+        self.var = variable
+        self.labels = [item[0] for item in OPERATORS]
+        super().__init__(
+            parent,
+            height=self.ui.px(40),
+            width=1,
+            bg=CARD_BG,
+            bd=0,
+            highlightthickness=0,
+            takefocus=True,
+            cursor="hand2",
+        )
+        self.var.trace_add("write", self.draw)
+        self.bind("<Button-1>", self.select)
+        for key in ("<Configure>", "<FocusIn>", "<FocusOut>"):
+            self.bind(key, self.draw)
+        for key, step in (("Left", -1), ("Right", 1), ("Up", -1), ("Down", 1)):
+            self.bind("<" + key + ">", lambda e, d=step: self.choose((self.current() + d) % len(self.labels)))
+
+    def current(self, index=None):
+        if index is None:
+            return self.labels.index(self.var.get()) if self.var.get() in self.labels else 0
+        self.var.set(self.labels[index])
+
+    def choose(self, index):
+        if index != self.current():
+            self.current(index)
+            self.event_generate("<<ComboboxSelected>>")
         return "break"
 
-    def draw(self):
-        self.delete("all")
-        checked = self.variable.get()
-        box = 24
-        x, y = 1, 7
-        fill = PRIMARY if checked else CARD_BG
-        outline = PRIMARY if checked else BORDER
-        self.round_rect(x, y, x + box, y + box, 6, fill=fill, outline=outline, width=2)
-        if checked:
-            self.create_line(x+6, y+13, x+11, y+18, x+19, y+7,
-                             fill="#FFFFFF", width=3, capstyle="round", joinstyle="round")
-        self.create_text(36, 19, text=self.text, fill="#334155", anchor="w",
-                         font=("Microsoft YaHei UI", 11))
+    def select(self, event):
+        self.focus_set()
+        self.choose(max(0, min(len(self.labels) - 1, event.x * len(self.labels) // self.winfo_width())))
 
-    def round_rect(self, x1, y1, x2, y2, r, **kwargs):
-        points = [
-            x1+r, y1, x2-r, y1, x2, y1, x2, y1+r,
-            x2, y2-r, x2, y2, x2-r, y2, x1+r, y2,
-            x1, y2, x1, y2-r, x1, y1+r, x1, y1,
-        ]
-        return self.create_polygon(points, smooth=True, **kwargs)
+    def draw(self, *_):
+        self.delete("all")
+        p = self.ui.px
+        w, h = self.winfo_width(), self.winfo_height()
+        if w < 10:
+            return
+        rounded(
+            self, 1, 1, w - 2, h - 2, p(9), fill="#EFF3F7", outline=PRIMARY if self.focus_get() is self else ""
+        )
+        step = (w - 2 * p(4)) / len(self.labels)
+        for i, label in enumerate(self.labels):
+            x = p(4) + i * step
+            active = i == self.current()
+            if active:
+                rounded(self, x, p(4), x + step, h - p(4), p(6), fill=CARD_BG, outline="#CEDFE6")
+            self.create_text(
+                x + step / 2,
+                h / 2,
+                text=label,
+                fill=PRIMARY_HOVER if active else MUTED,
+                font=(FONT, -min(p(13), max(10, int((step - 4) / 4))), "bold" if active else "normal"),
+            )
 
 
 class PlaceholderEntry(tk.Entry):
@@ -1389,10 +1478,9 @@ class PlaceholderEntry(tk.Entry):
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        diag_log("APP started", version="diagnostic", log_path=DIAG_LOG_PATH)
-        self.title("天科校园网")
+        diag_log("APP started", version="1.3", log_path=DIAG_LOG_PATH)
+        self.title("天科校网 v1.3")
         self._set_initial_geometry()
-        self.minsize(620, 700)
         self.configure(bg=UI_BG)
         self.option_add("*Font", "{Microsoft YaHei UI} 10")
         self.client = CampusClient()
@@ -1410,194 +1498,216 @@ class App(tk.Tk):
         self.account_var = tk.StringVar()
         self.password_var = tk.StringVar()
         self.last_mode = "auto"
-        self._allow_window_growth = True
-        self.icon_image = None
-        self.eye_open_image = None
-        self.eye_closed_image = None
-        self.ui_images = {}
+        self.corner_cache = {}
         self._set_window_icon()
-        self._load_ui_images()
         self._build_ui()
         self._load_config()
         self.protocol("WM_DELETE_WINDOW", self.confirm_exit)
-        self.after(120, self._fit_initial_window)
         self.account_var.trace_add("write", self._account_changed)
         self.password_var.trace_add("write", self._password_changed)
         self.password_entry.bind("<FocusOut>", self._password_complete, add=True)
         self.operator_combo.bind("<<ComboboxSelected>>", self._update_operator_labels)
         self._update_operator_labels()
-        self._schedule_detection(300)
+        self._schedule_detection(300, startup=True)
+
+    def px(self, value):
+        return round(value * self.scale)
 
     def _set_initial_geometry(self):
-        screen_w = self.winfo_screenwidth()
-        screen_h = self.winfo_screenheight()
-        width = min(720, max(680, screen_w - 220))
-        height = min(940, max(820, screen_h - 140))
-        x = max(20, (screen_w - width) // 2)
-        y = max(20, (screen_h - height) // 2)
+        left, top, sw, sh = work_area()
+        dpi = float(self.tk.call("tk", "scaling")) * 72 / 96
+        self.scale = min(2, max(1, round(dpi * 4) / 4))
+        self.scale = min(self.scale, max(1, (sw - 30) / 430), max(1, (sh - 100) / 458))
+        p = self.px
+        available_w = max(300, sw - p(32))
+        available_h = max(260, sh - p(74))
+        wide = available_w >= p(766)
+        width = min(available_w, p(872 if wide else 498))
+        height = min(available_h, p(478 if wide else 796))
+        self.minsize(min(p(406), width), min(p(414), height))
+        x = left + max(0, (sw - width) // 2)
+        y = top + max(0, (sh - height - p(40)) // 2)
         self.geometry(f"{width}x{height}+{x}+{y}")
 
-    def _fit_initial_window(self):
-        self.update_idletasks()
-        self.update_idletasks()
-        req_h = self.content.winfo_reqheight() + 52
-        max_h = self.winfo_screenheight() - 80
-        target_h = min(max_h, max(760, req_h + 28))
-        target_w = max(self.winfo_width(), 680)
-        x = max(20, (self.winfo_screenwidth() - target_w) // 2)
-        y = max(20, (self.winfo_screenheight() - target_h) // 2)
-        self.geometry(f"{target_w}x{target_h}+{x}+{y}")
-        self.after_idle(self._update_scroll_region)
-
     def _set_window_icon(self):
-        ico = resource_path("assets/app_icon.ico")
-        try:
-            if ico.exists():
-                self.iconbitmap(str(ico))
-        except Exception:
-            pass
-
-        # Windows title-bar/taskbar icons look sharper when Tk receives multiple
-        # explicit bitmap sizes instead of one large PNG being downscaled.
-        self.icon_images = []
-        for name in (
-            "app_icon_16.png",
-            "app_icon_24.png",
-            "app_icon_32.png",
-            "app_icon_48.png",
-            "app_icon_64.png",
-            "app_icon_128.png",
-            "app_icon_256.png",
-            "app_icon.png",
-        ):
-            path = resource_path(f"assets/{name}")
-            try:
-                if path.exists():
-                    self.icon_images.append(tk.PhotoImage(file=str(path)))
-            except Exception:
-                pass
-        if self.icon_images:
-            try:
-                self.iconphoto(True, *self.icon_images)
-                self.icon_image = self.icon_images[-1]
-            except Exception:
-                pass
-
-    def _load_ui_images(self):
-        try:
-            self.eye_open_image = tk.PhotoImage(file=str(resource_path("assets/eye_open.png")))
-            self.eye_closed_image = tk.PhotoImage(file=str(resource_path("assets/eye_closed.png")))
-        except Exception:
-            self.eye_open_image = None
-            self.eye_closed_image = None
-        for name in (
-            "ui_user", "ui_lock", "ui_globe", "ui_wifi", "ui_logout",
-            "ui_refresh", "ui_warning", "ui_flow", "ui_notice", "ui_exit",
-        ):
-            try:
-                path = resource_path(f"assets/{name}.png")
-                if path.exists():
-                    self.ui_images[name] = tk.PhotoImage(file=str(path))
-            except Exception:
-                pass
+        path = resource_path("assets/desktop")
+        self.iconbitmap(default=str(path / "tust.ico"))
+        dpi = min((100, 125, 150, 175, 200), key=lambda d: abs(d - self.scale * 100))
+        self.images = {
+            name: tk.PhotoImage(file=str(path / f"{name}{dpi}.png"))
+            for name in (
+                "github",
+                "eye",
+                "hidden",
+                "up",
+                "down",
+                "wifi",
+                "wired",
+                "logout",
+                "refresh",
+                "check",
+            )
+        }
 
     def _build_ui(self):
-        self.grid_columnconfigure(0, weight=1)
-        self.grid_columnconfigure(1, weight=0)
-        self.grid_rowconfigure(0, weight=1)
-        self.canvas = tk.Canvas(self, bg=UI_BG, highlightthickness=0)
+        p = self.px
+        style = ttk.Style(self)
+        style.theme_use("clam")
+        style.configure(
+            "Vertical.TScrollbar",
+            width=p(10),
+            arrowsize=p(10),
+            gripcount=0,
+            troughcolor=FIELD,
+            background="#C3D2DF",
+            borderwidth=0,
+            bordercolor=FIELD,
+            lightcolor=FIELD,
+            darkcolor=FIELD,
+            arrowcolor=MUTED,
+        )
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(0, weight=1)
+        self.canvas = tk.Canvas(self, bg=UI_BG, highlightthickness=0, bd=0, width=1, height=1)
         self.canvas.grid(row=0, column=0, sticky="nsew")
-        self.page_scrollbar = tk.Scrollbar(self, orient="vertical", command=self.canvas.yview, width=14)
-        self.page_scrollbar.grid(row=0, column=1, sticky="ns")
+        self.page_scrollbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
         self.canvas.configure(yscrollcommand=self.page_scrollbar.set)
         self.content = tk.Frame(self.canvas, bg=UI_BG)
         self.content_window = self.canvas.create_window((0, 0), window=self.content, anchor="nw")
-        self.content.bind("<Configure>", self._update_scroll_region)
         self.canvas.bind("<Configure>", self._resize_content)
         self.canvas.bind_all("<MouseWheel>", self._on_mousewheel)
-        self.content.grid_columnconfigure(0, weight=1)
-
-        self._header(self.content, 0)
-        self.form_canvas, self.form_panel = self._card(self.content, row=1, pady=(6, 18), auto_height=True)
-        self.form_panel.grid_columnconfigure(0, weight=1)
-
-        self.account_entry = self._entry_row(self.form_panel, "学号", "请输入学号", 0, "user")
-        self.password_entry = self._password_row(self.form_panel, 2)
+        self._header()
+        self.form_canvas, self.form_panel = self._card()
+        self.form_panel.columnconfigure(1, weight=1)
+        self.form_panel.rowconfigure(5, weight=1)
+        self._heading(self.form_panel, "连接设置").grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(p(3), p(14))
+        )
+        for i, name in enumerate(("学号", "密码", "联网方式"), 1):
+            tk.Label(self.form_panel, text=name, bg=CARD_BG, fg=MUTED, font=(FONT, -p(14)), padx=0).grid(
+                row=i, column=0, sticky="w", padx=(0, p(16)), pady=(0, p(10))
+            )
+        self.account_entry = self._input(1, self.account_var, "请输入学号")
+        self.password_entry = self._input(2, self.password_var, "请输入密码", password=True)
         self.operator_var = tk.StringVar(value=OPERATORS[0][0])
-        self.operator_combo = self._operator_row(self.form_panel, 4)
-
+        self.operator_combo = OperatorBar(self.form_panel, self.operator_var)
+        self.operator_combo.grid(row=3, column=1, sticky="ew", pady=(0, p(10)))
         self.save_var = tk.BooleanVar(value=True)
         self.save_check = ToggleCheck(self.form_panel, self.save_var, "保存账号密码到本机")
-        self.save_check.grid(row=6, column=0, sticky="w", padx=30, pady=(2, 12))
-
-        self.login_buttons_frame = tk.Frame(self.form_panel, bg=CARD_BG)
-        self.login_buttons_frame.grid(row=7, column=0, sticky="ew", padx=30, pady=(6, 6))
-        self.login_buttons_frame.grid_columnconfigure(0, weight=1)
-        self.login_buttons_frame.grid_columnconfigure(1, weight=1)
+        self.save_check.grid(row=4, column=1, sticky="w")
+        self.login_buttons_frame = bar = tk.Frame(self.form_panel, bg=CARD_BG)
+        bar.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(p(12), 0))
+        for i, fraction in enumerate((4, 4, 3)):
+            bar.columnconfigure(i, weight=fraction, uniform="actions")
         self.wired_login_button = RoundButton(
-            self.login_buttons_frame, text="网线联网", command=lambda: self.login("wired"),
-            bg=PRIMARY, fg="#FFFFFF", hover=PRIMARY_HOVER, height=50, radius=12, font_size=15,
+            bar, "网线联网", lambda: self.login("wired"), SOFT, "#006F70", "#C8EFE8", icon="wired"
         )
-        self.wired_login_button.grid(row=0, column=0, sticky="ew", padx=(0, 6))
         self.wifi_login_button = RoundButton(
-            self.login_buttons_frame, text="WiFi联网", command=lambda: self.login("wifi"),
-            bg="#0EA5E9", fg="#FFFFFF", hover="#0284C7", height=50, radius=12, font_size=15,
+            bar, "WiFi联网", lambda: self.login("wifi"), PRIMARY, CARD_BG, PRIMARY_HOVER, icon="wifi"
         )
-        self.wifi_login_button.grid(row=0, column=1, sticky="ew", padx=(6, 0))
-        self.logout_button = self._button(self.form_panel, "注销", "#F8FBFF", BLUE, self.logout, 8,
-                                         hover=SOFT_BLUE, outline="#7AA7FF", font_size=15)
-        self.refresh_button = self._button(self.form_panel, "刷新流量", "#F0FAFF", "#0369A1", self.refresh, 9,
-                                           hover="#E0F2FE", outline="#8BD5EA", font_size=15)
+        self.logout_button = RoundButton(bar, "注销", self.logout, CARD_BG, TEXT, FIELD, BORDER, icon="logout")
+        for i, button in enumerate((self.wired_login_button, self.wifi_login_button, self.logout_button)):
+            button.grid(row=0, column=i, sticky="ew", padx=(p(8) if i else 0, 0))
         self._build_account_history_overlay()
-
-        self.status_canvas, self.status_panel = self._card(self.content, row=2, pady=(0, 24), auto_height=True)
-        self.status_panel.grid_columnconfigure(2, weight=1)
+        self.status_canvas, self.status_shell = self._card()
         self.status_msg_var = tk.StringVar(value="等待操作")
         self.flow_msg_var = tk.StringVar(value="等待登录结果")
         self.logged_in = False
         self.connected_status = ""
         self.connected_mode = ""
         self._build_status_panel()
+        self.status_msg_var.trace_add("write", self._status_style)
         self.flow_msg_var.trace_add("write", self._render_details)
         self._render_details()
+        self._wide = None
+        self._layout_job = None
 
-    def _header(self, parent, row):
-        header = tk.Frame(parent, bg=UI_BG)
-        header.grid(row=row, column=0, sticky="ew", padx=42, pady=(30, 18))
-        header.grid_columnconfigure(0, weight=1)
-        tk.Label(header, text="天科校园网", bg=UI_BG, fg=TEXT,
-                 font=("Microsoft YaHei UI", 36, "bold")).grid(row=0, column=0, sticky="ew")
-        sub = tk.Frame(header, bg=UI_BG)
-        sub.grid(row=1, column=0, pady=(8, 0))
-        tk.Frame(sub, bg="#BFE6EB", width=84, height=1).grid(row=0, column=0, padx=(0, 10), pady=10)
-        tk.Label(sub, text="校园网一键连接", bg=UI_BG, fg=MUTED,
-                 font=("Microsoft YaHei UI", 14)).grid(row=0, column=1)
-        tk.Frame(sub, bg="#BFE6EB", width=84, height=1).grid(row=0, column=2, padx=(10, 0), pady=10)
+    def _header(self):
+        p = self.px
+        self.banner = tk.Canvas(self.content, height=p(93), bg=UI_BG, bd=0, highlightthickness=0)
+        self.horizon = self.banner.create_image(0, 0, anchor="e")
+        self.banner_sizes = {}
+        for size in (296, 240, 180):
+            try:
+                self.banner_sizes[size] = campus_banner(self, p(size))
+            except (OSError, AttributeError, tk.TclError):
+                # Decorative artwork should never prevent authentication.
+                break
+        title = tkfont.Font(family=FONT, size=-p(26), weight="bold")
+        self.brand_font = title
+        self.banner.create_text(p(25), p(36), text="天科校网", font=title, fill=TEXT, anchor="w")
+        self.banner.create_text(
+            p(26), p(67), text="校园网一键连接    ·    v1.3", font=(FONT, -p(13)), fill=MUTED, anchor="w"
+        )
+        self.github = RoundButton(
+            self.banner, "", self._open_repository, UI_BG, TEXT, "#DEE9F2", height=36, width=36, icon="github"
+        )
+        self.banner.create_window(p(33) + title.measure("天科校网"), p(36), window=self.github, anchor="w")
 
-    def _card(self, parent, row, pady, auto_height=False):
-        outer = RoundedCanvas(parent, radius=18, fill=CARD_BG, outline=BORDER, width=1, height=100)
-        outer.grid(row=row, column=0, sticky="ew", padx=48, pady=pady)
-        frame = tk.Frame(outer, bg=CARD_BG)
-        window = outer.create_window((0, 0), window=frame, anchor="nw")
-        def place_inner(event=None):
-            # The embedded frame must keep its natural height when labels wrap.
-            outer.coords(window, 1, 1)
-            outer.itemconfigure(window, width=max(2, outer.winfo_width() - 2))
-        outer.bind("<Configure>", place_inner, add=True)
-        if auto_height:
-            def fit_height(event=None):
-                outer.configure(height=max(80, frame.winfo_reqheight() + 2))
-                self.after_idle(self._update_scroll_region)
-            frame.bind("<Configure>", fit_height)
-        return outer, frame
+    def _open_repository(self):
+        try:
+            if webbrowser.open(REPOSITORY):
+                return
+        except (OSError, webbrowser.Error):
+            pass
+        self.show_notice("无法打开默认浏览器，请手动访问\n" + REPOSITORY)
 
-    def _section_label(self, parent, text, row, icon):
-        holder = tk.Frame(parent, bg=CARD_BG)
-        holder.grid(row=row, column=0, sticky="ew", padx=30,
-                    pady=(26 if row == 0 else 18, 8))
-        VectorIcon(holder, icon, size=24, color=PRIMARY, bg=CARD_BG).grid(row=0, column=0, sticky="w", padx=(0, 10), pady=1)
-        tk.Label(holder, text=text, bg=CARD_BG, fg="#12233D", anchor="w",
-                 font=("Microsoft YaHei UI", 12, "bold")).grid(row=0, column=1, sticky="w", pady=1)
+    def _card(self):
+        card = RoundedCanvas(self.content, radius=self.px(18), height=1)
+        frame = tk.Frame(card, bg=CARD_BG)
+        pad = self.px(21)
+        frame.place(x=pad, y=pad, relwidth=1, relheight=1, width=-2 * pad, height=-2 * pad)
+        return card, frame
+
+    def _heading(self, parent, text):
+        return tk.Label(
+            parent,
+            text=text,
+            font=(FONT, -self.px(17), "bold"),
+            height=1,
+            fg=TEXT,
+            bg=CARD_BG,
+            anchor="w",
+            padx=0,
+            pady=0,
+        )
+
+    def _input(self, row, var, hint, password=False):
+        p = self.px
+        frame = RoundedCanvas(self.form_panel, radius=p(9), fill=FIELD, height=p(44))
+        frame.grid(row=row, column=1, sticky="ew", pady=(0, p(10)))
+        edit = PlaceholderEntry(
+            frame,
+            textvariable=var,
+            placeholder=hint,
+            show_char="*" if password else "",
+            bg=FIELD,
+            fg=TEXT,
+            relief="flat",
+            bd=0,
+            insertbackground=PRIMARY,
+            selectbackground=PRIMARY,
+            font=(FONT, -p(15)),
+            width=1,
+        )
+        if password:
+            button = self.eye_button = EyeButton(frame, self.toggle_password)
+            edit.bind("<Return>", lambda event: self.focus_operator())
+        else:
+            self.account_entry_canvas = frame
+            button = self.account_history_button = DropArrowButton(frame, self._toggle_account_history)
+            edit.bind("<Return>", lambda event: self.password_entry.focus_set())
+        edit.place(x=p(13), rely=0.5, anchor="w", relwidth=1, width=-p(62))
+        button.place(relx=1, x=-p(5), rely=0.5, anchor="e")
+        for key, active in (("<FocusIn>", True), ("<FocusOut>", False)):
+            edit.bind(key, lambda event, a=active: self._focus_input(frame, a), add=True)
+        frame.bind("<Button-1>", lambda e: edit.focus_set())
+        return edit
+
+    def _focus_input(self, canvas, active):
+        canvas.outline = PRIMARY if active else BORDER
+        canvas.outline_width = self.px(2) if active else 1
+        canvas._redraw()
 
     def _delete_account(self, account):
         if account not in self.saved_accounts:
@@ -1637,58 +1747,17 @@ class App(tk.Tk):
             self._set_result("已删除本机保存的账号", "请选择或输入账号")
         self.account_history_button.focus_set()
 
-    def _draw_section_icon(self, parent, icon):
-        c = tk.Canvas(parent, width=24, height=24, bg=CARD_BG, highlightthickness=0)
-        if icon == "user":
-            c.create_oval(8, 3, 16, 11, fill=PRIMARY, outline=PRIMARY)
-            c.create_polygon(4, 22, 20, 22, 18, 14, 6, 14, fill=PRIMARY, outline=PRIMARY)
-        elif icon == "lock":
-            c.create_arc(7, 3, 17, 15, start=0, extent=180, style="arc", outline=PRIMARY, width=2)
-            c.create_rectangle(5, 11, 19, 22, fill=PRIMARY, outline=PRIMARY)
-            c.create_oval(11, 15, 13, 17, fill="#FFFFFF", outline="#FFFFFF")
-        else:
-            c.create_oval(3, 3, 21, 21, outline=PRIMARY, width=2)
-            c.create_line(12, 3, 12, 21, fill=PRIMARY, width=2)
-            c.create_arc(6, 3, 18, 21, start=90, extent=180, outline=PRIMARY, width=2)
-            c.create_arc(6, 3, 18, 21, start=-90, extent=180, outline=PRIMARY, width=2)
-            c.create_line(4, 12, 20, 12, fill=PRIMARY, width=2)
-        return c
-
-    def _entry_row(self, parent, label, placeholder, row, icon):
-        self._section_label(parent, label, row, icon)
-        frame = RoundedCanvas(parent, radius=10, fill="#FBFDFF", outline="#B8C7D8", width=1, height=54)
-        frame.grid(row=row + 1, column=0, sticky="ew", padx=30, pady=(0, 6))
-        if label == "学号":
-            self.account_entry_canvas = frame
-        entry = PlaceholderEntry(frame, textvariable=self.account_var, placeholder=placeholder, relief="flat", bd=0, bg="#FBFDFF",
-                                 fg=TEXT, insertbackground=TEXT, font=("Microsoft YaHei UI", 13))
-        win = frame.create_window((16, 27), window=entry, anchor="w")
-        history_win = None
-        if label == "学号":
-            self.account_history_button = DropArrowButton(frame, self._toggle_account_history)
-            history_win = frame.create_window((1, 1), window=self.account_history_button, anchor="nw")
-        def resize(event=None):
-            right_pad = 82 if history_win else 32
-            frame.itemconfigure(win, width=max(50, frame.winfo_width() - right_pad))
-            if history_win:
-                frame.coords(history_win, max(2, frame.winfo_width() - 56), 5)
-        frame.bind("<Configure>", resize, add=True)
-        entry.bind("<FocusIn>", lambda event: self._focus_input(frame, entry, True), add=True)
-        entry.bind("<FocusOut>", lambda event: self._account_focus_out(frame, entry) if label == "学号" else self._focus_input(frame, entry, False), add=True)
-        entry.bind("<Return>", lambda event: self.password_entry.focus_set())
-        return entry
-
     def _build_account_history_overlay(self):
         self.account_history_expanded = False
         self.account_history_panel = RoundedCanvas(
             self.content,
             radius=16,
-            fill="#D2EBEF",
-            outline="#69AEB9",
+            fill="#E7EFF4",
+            outline="#9ACBC8",
             width=1,
             height=46,
         )
-        inner = tk.Frame(self.account_history_panel, bg="#D2EBEF")
+        inner = tk.Frame(self.account_history_panel, bg="#E7EFF4")
         win = self.account_history_panel.create_window((1, 1), window=inner, anchor="nw")
         self.account_history_panel.bind(
             "<Configure>",
@@ -1701,11 +1770,11 @@ class App(tk.Tk):
         )
         inner.grid_columnconfigure(0, weight=1)
         inner.grid_rowconfigure(0, weight=1)
-        self.history_view = tk.Canvas(inner, bg="#D2EBEF", bd=0, highlightthickness=0, height=1, width=1)
+        self.history_view = tk.Canvas(inner, bg="#E7EFF4", bd=0, highlightthickness=0, height=1, width=1)
         self.history_view.grid(row=0, column=0, sticky="nsew", padx=6, pady=6)
         self.history_scroll = ttk.Scrollbar(inner, orient="vertical", command=self.history_view.yview)
         self.history_view.configure(yscrollcommand=self.history_scroll.set)
-        self.history_rows = tk.Frame(self.history_view, bg="#D2EBEF")
+        self.history_rows = tk.Frame(self.history_view, bg="#E7EFF4")
         self.history_rows.grid_columnconfigure(0, weight=1)
         rows_win = self.history_view.create_window(0, 0, window=self.history_rows, anchor="nw")
         self.history_view.bind("<Configure>", lambda e: self.history_view.itemconfigure(rows_win, width=e.width))
@@ -1714,64 +1783,6 @@ class App(tk.Tk):
         self.history_buttons = []
         self.account_history_panel.place_forget()
         self.bind_all("<Button-1>", self._maybe_collapse_account_history, add=True)
-
-    def _password_row(self, parent, row):
-        self._section_label(parent, "密码", row, "lock")
-        frame = RoundedCanvas(parent, radius=10, fill="#FBFDFF", outline="#B8C7D8", width=1, height=54)
-        frame.grid(row=row + 1, column=0, sticky="ew", padx=30, pady=(0, 6))
-        entry = PlaceholderEntry(frame, textvariable=self.password_var, placeholder="请输入密码", show_char="*", relief="flat", bd=0,
-                                 bg="#FBFDFF", fg=TEXT, insertbackground=TEXT,
-                                 font=("Microsoft YaHei UI", 13))
-        win = frame.create_window((16, 27), window=entry, anchor="w")
-        self.eye_button = EyeButton(frame, self.toggle_password, self.eye_open_image, self.eye_closed_image)
-        eye_win = frame.create_window((1, 1), window=self.eye_button, anchor="nw")
-        def resize(event=None):
-            width = max(50, frame.winfo_width() - 82)
-            frame.itemconfigure(win, width=width)
-            frame.coords(eye_win, max(2, frame.winfo_width() - 60), 4)
-            frame.delete("eye-separator")
-            frame.create_line(frame.winfo_width() - 64, 7, frame.winfo_width() - 64,
-                              frame.winfo_height() - 6, fill="#D7E2EA", width=1,
-                              tags="eye-separator")
-            frame.tag_raise("eye-separator")
-        frame.bind("<Configure>", resize, add=True)
-        entry.bind("<Return>", lambda event: self.focus_operator())
-        entry.bind("<FocusIn>", lambda event: self._focus_input(frame, entry, True), add=True)
-        entry.bind("<FocusOut>", lambda event: self._focus_input(frame, entry, False), add=True)
-        return entry
-
-    def _operator_row(self, parent, row):
-        self._section_label(parent, "联网方式", row, "globe")
-        style = ttk.Style(self)
-        try:
-            style.theme_use("clam")
-        except Exception:
-            pass
-        style.configure("Campus.TCombobox", fieldbackground="#FBFDFF", background="#FBFDFF",
-                        foreground=TEXT, bordercolor="#B8C7D8", lightcolor="#B8C7D8",
-                        darkcolor="#B8C7D8", arrowcolor=PRIMARY, padding=9)
-        combo = ttk.Combobox(parent, textvariable=self.operator_var,
-                             values=[item[0] for item in OPERATORS], state="readonly",
-                             style="Campus.TCombobox", font=("Microsoft YaHei UI", 12))
-        combo.grid(row=row + 1, column=0, sticky="ew", padx=30, pady=(0, 8), ipady=9)
-        return combo
-
-    def _button(self, parent, text, bg, fg, command, row, hover=None, outline=None, font_size=12, icon=None):
-        btn = RoundButton(parent, text=text, command=command, bg=bg, fg=fg, hover=hover,
-                          outline=outline, height=50, radius=12, font_size=font_size,
-                          icon=icon)
-        btn.grid(row=row, column=0, sticky="ew", padx=30, pady=(6, 6))
-        return btn
-
-    def _focus_input(self, canvas, entry, active):
-        canvas.fill = "#F4FBFF" if active else "#FBFDFF"
-        canvas.outline = PRIMARY if active else "#B8C7D8"
-        canvas.outline_width = 2 if active else 1
-        canvas._redraw()
-        entry.configure(bg=canvas.fill)
-
-    def _account_focus_out(self, canvas, entry):
-        self._focus_input(canvas, entry, False)
 
     def _toggle_account_history(self):
         if self.account_history_expanded:
@@ -1790,14 +1801,14 @@ class App(tk.Tk):
             for col, label, action in ((0, account, self._select_saved_account), (1, "×", self._delete_account)):
                 button = tk.Button(
                     self.history_rows, text=label, command=lambda key=account, fn=action: fn(key),
-                    font=("Microsoft YaHei UI", 12, "bold" if col else "normal"),
-                    fg="#A62032" if col else TEXT, bg="#F3FAFC", activeforeground="#94182A" if col else TEXT,
-                    activebackground="#FFDDE2" if col else "#BFE9EF", anchor="center" if col else "w",
+                    font=(FONT, -self.px(14), "bold" if col else "normal"),
+                    fg="#A62032" if col else TEXT, bg="#FFFFFF", activeforeground="#94182A" if col else TEXT,
+                    activebackground="#FFDDE2" if col else "#E1F5F1", anchor="center" if col else "w",
                     cursor="hand2", bd=0, relief="flat", padx=10, pady=3, takefocus=True,
-                    highlightthickness=2, highlightcolor="#1D4ED8", highlightbackground="#D2EBEF")
+                    highlightthickness=2, highlightcolor="#007F7B", highlightbackground="#E7EFF4")
                 button.grid(row=index, column=col, sticky="nsew")
                 button.bind("<Enter>", lambda e: e.widget.configure(bg=e.widget["activebackground"]))
-                button.bind("<Leave>", lambda e: e.widget.configure(bg="#F3FAFC"))
+                button.bind("<Leave>", lambda e: e.widget.configure(bg="#FFFFFF"))
                 button.bind("<Return>", lambda e: e.widget.invoke() or "break")
                 button.bind("<Escape>", self._dismiss_history)
                 button.bind("<FocusIn>", self._reveal_history_button)
@@ -1806,7 +1817,7 @@ class App(tk.Tk):
                 pair.append(button)
             self.history_buttons.append(pair)
         if not accounts:
-            tk.Label(self.history_rows, text="暂无保存账号", bg="#D2EBEF", fg=TEXT,
+            tk.Label(self.history_rows, text="暂无保存账号", bg="#E7EFF4", fg=TEXT,
                      font=("Microsoft YaHei UI", 12), pady=5).grid(sticky="ew")
         if len(accounts) > 4:
             self.history_scroll.grid(row=0, column=1, sticky="ns", pady=6)
@@ -1828,9 +1839,9 @@ class App(tk.Tk):
             return
         self.update_idletasks()
         height = height or self.account_history_panel.winfo_height()
-        x = self.form_canvas.winfo_x() + 30
-        y = self.form_canvas.winfo_y() + self.account_entry_canvas.winfo_y() + self.account_entry_canvas.winfo_height() - 1
-        width = max(220, self.account_entry_canvas.winfo_width())
+        x = self.account_entry_canvas.winfo_rootx() - self.content.winfo_rootx()
+        y = self.account_entry_canvas.winfo_rooty() - self.content.winfo_rooty() + self.account_entry_canvas.winfo_height()
+        width = self.account_entry_canvas.winfo_width()
         self.account_history_panel.place(x=x, y=y, width=width, height=height)
         self.account_history_panel.tk.call("raise", self.account_history_panel._w)
 
@@ -1909,93 +1920,238 @@ class App(tk.Tk):
         self.account_order.insert(0, account)
 
     def _build_status_panel(self):
-        accent = tk.Frame(self.status_panel, bg=PRIMARY, width=6)
-        accent.grid(row=0, column=0, rowspan=3, sticky="nsw")
-        self.status_icon = self._mini_icon(self.status_panel, "!", WARNING, row=0)
-        status_text = tk.Frame(self.status_panel, bg=CARD_BG)
-        status_text.grid(row=0, column=2, sticky="ew", padx=(10, 28), pady=(20, 12))
-        status_text.grid_columnconfigure(1, weight=1, minsize=120)
-        tk.Label(status_text, text="操作状态：", bg=CARD_BG, fg=TEXT,
-                 font=("Microsoft YaHei UI", 10, "bold")).grid(row=0, column=0, sticky="nw")
-        self.status_label = tk.Label(status_text, textvariable=self.status_msg_var, bg=CARD_BG,
-                                     fg=TEXT, font=("Microsoft YaHei UI", 10),
-                                     justify="left", wraplength=520)
-        self.status_label.grid(row=0, column=1, sticky="ew")
-        self.status_label.configure(anchor="w")
+        p = self.px
+        shell = self.status_shell
+        shell.columnconfigure(0, weight=1)
+        shell.rowconfigure(1, weight=1)
+        top = tk.Frame(shell, bg=CARD_BG)
+        top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, p(9)))
+        top.columnconfigure(0, weight=1)
+        self.detail_title = tk.StringVar(value="流量信息：")
+        heading = self._heading(top, "流量信息")
+        heading.grid(row=0, column=0, sticky="w")
+        self.detail_title.trace_add(
+            "write", lambda *_: heading.configure(text=self.detail_title.get().rstrip("："))
+        )
+        self.refresh_button = RoundButton(
+            top,
+            "刷新流量",
+            self.refresh,
+            CARD_BG,
+            PRIMARY_HOVER,
+            SOFT,
+            width=97,
+            height=30,
+            font_size=13,
+            icon="refresh",
+            bold=False,
+        )
+        self.refresh_button.grid(row=0, column=1, sticky="e")
+        view = self.info_view = tk.Canvas(
+            shell, bg=CARD_BG, width=1, height=1, highlightthickness=0, bd=0, takefocus=1
+        )
+        view.grid(row=1, column=0, sticky="nsew")
+        self.info_scroll = ttk.Scrollbar(shell, orient="vertical", command=view.yview)
+        view.configure(yscrollcommand=self.info_scroll.set)
+        for key, amount in (("Prior", -1), ("Next", 1)):
+            view.bind("<" + key + ">", lambda e, n=amount: view.yview_scroll(n, "pages"))
+        view.bind("<Home>", lambda e: view.yview_moveto(0))
+        view.bind("<End>", lambda e: view.yview_moveto(1))
+        self.status_panel = tk.Frame(view, bg=CARD_BG)
+        window = view.create_window(0, 0, window=self.status_panel, anchor="nw")
+
+        def fit(event):
+            view.itemconfigure(window, width=event.width)
+            self._update_scroll_region()
+
+        view.bind("<Configure>", fit)
+        self.status_panel.bind("<Configure>", self._update_scroll_region)
+        self.status_panel.columnconfigure(0, weight=1)
+        self.status_strip = tk.Frame(self.status_panel)
+        self.status_strip.grid(row=0, column=0, sticky="ew", pady=(0, p(10)))
+        self.status_strip.columnconfigure(1, weight=1)
+        self.dot = tk.Canvas(self.status_strip, width=p(14), height=p(14), bd=0, highlightthickness=0)
+        self.dot.grid(row=0, column=0, sticky="nw", padx=(p(10), p(7)), pady=(p(12), 0))
+        self.status_label = tk.Label(
+            self.status_strip,
+            textvariable=self.status_msg_var,
+            justify="left",
+            font=(FONT, -p(13)),
+            anchor="w",
+            padx=0,
+            pady=0,
+            wraplength=p(302),
+        )
+        self.status_label.grid(row=0, column=1, sticky="ew", padx=(0, p(9)), pady=p(9))
         self.status_label.bind("<Configure>", self._wrap_to_width)
+        self.detail_grid = tk.Frame(self.status_panel, bg=CARD_BG)
+        self.detail_grid.grid(row=1, column=0, sticky="ew", padx=p(3))
+        self.detail_grid.columnconfigure(2, weight=1)
+        self.meter = tk.Canvas(self.status_panel, bg=CARD_BG, width=1, height=p(37), bd=0, highlightthickness=0)
+        self.meter.bind("<Configure>", self._paint_meter)
 
-        sep = tk.Frame(self.status_panel, bg="#E5EDF4", height=1)
-        sep.grid(row=1, column=1, columnspan=2, sticky="ew", padx=36, pady=(0, 0))
-
-        self.flow_icon = self._mini_icon(self.status_panel, "◆", BLUE, row=2)
-        flow_text = tk.Frame(self.status_panel, bg=CARD_BG)
-        flow_text.grid(row=2, column=2, sticky="ew", padx=(10, 28), pady=(14, 20))
-        flow_text.grid_columnconfigure(1, weight=1, minsize=120)
-        self.detail_title = tk.StringVar(value="流量：")
-        tk.Label(flow_text, textvariable=self.detail_title, bg=CARD_BG, fg=TEXT,
-                 font=("Microsoft YaHei UI", 10, "bold")).grid(row=0, column=0, sticky="nw")
-        self.detail_grid = tk.Frame(flow_text, bg=CARD_BG)
-        self.detail_grid.grid(row=0, column=1, sticky="ew")
-        self.detail_grid.grid_columnconfigure(2, weight=1)
-        self.detail_grid.grid_columnconfigure(0, minsize=tkfont.Font(
-            font=("Microsoft YaHei UI", 10)).measure("计费方式"))
+    def _status_style(self, *_):
+        msg = self.status_msg_var.get()
+        if any(word in msg for word in ("失败", "锁定", "超时", "切换账号", "未成功", "错误")):
+            bg, ink, dot = "#FFF6E8", "#915213", "#DB8B23"
+        elif self._active:
+            bg, ink, dot = "#ECF4FF", "#25568C", "#3577BE"
+        elif self.logged_in:
+            bg, ink, dot = "#E6F7F2", "#06665D", "#099C7F"
+        else:
+            bg, ink, dot = "#F0F4F8", "#415770", "#788CA3"
+        self.status_strip.configure(bg=bg)
+        self.status_label.configure(bg=bg, fg=ink)
+        self.dot.configure(bg=bg)
+        self.dot.delete("all")
+        self.dot.create_oval(self.px(3), self.px(3), self.px(11), self.px(11), fill=dot, outline="")
+        self.info_view.yview_moveto(0)
 
     @staticmethod
     def _wrap_to_width(event):
         label = event.widget
-        wrap = max(30, event.width - 6)
+        wrap = max(30, event.width - 5)
         if int(label.cget("wraplength")) != wrap:
             label.configure(wraplength=wrap)
 
     def _render_details(self, *_):
+        p = self.px
         for child in self.detail_grid.winfo_children():
             child.destroy()
-        opts = dict(bg=CARD_BG, fg="#334155", font=("Microsoft YaHei UI", 10),
-                    anchor="nw", justify="left", padx=0, pady=1)
-        for row, line in enumerate(self.flow_msg_var.get().splitlines()):
+        lines = self.flow_msg_var.get().splitlines()
+        self._usage_bar(lines)
+        opts = dict(bg=CARD_BG, font=(FONT, -p(13)), anchor="nw", justify="left", padx=0, pady=0)
+        pad = p(4 if len(lines) <= 5 else 1)
+        for row, line in enumerate(lines):
             name, colon, value = line.partition("：")
             field = bool(colon and 1 <= len(name) <= 6)
             if field:
                 if len(name) == 2:
                     name = "　　".join(name)
-                tk.Label(self.detail_grid, text=name, **opts).grid(row=row, column=0, sticky="nw")
-                tk.Label(self.detail_grid, text="：", **opts).grid(row=row, column=1, sticky="nw")
-            label = tk.Label(self.detail_grid, text=value if field else line, wraplength=320, **opts)
-            label.grid(row=row, column=2 if field else 0, columnspan=1 if field else 3, sticky="ew")
+                tk.Label(self.detail_grid, text=name, fg=MUTED, **opts).grid(
+                    row=row, column=0, sticky="nw", pady=pad
+                )
+                tk.Label(self.detail_grid, text="：", fg=MUTED, **opts).grid(
+                    row=row, column=1, sticky="nw", pady=pad, padx=(0, p(9))
+                )
+            label = tk.Label(
+                self.detail_grid, text=value if field else line, fg=TEXT, wraplength=p(242), **opts
+            )
+            label.grid(row=row, column=2 if field else 0, columnspan=1 if field else 3, sticky="ew", pady=pad)
             label.bind("<Configure>", self._wrap_to_width)
+        self.info_view.yview_moveto(0)
 
-    def _mini_icon(self, parent, symbol, color, row):
-        kind = "warning" if symbol == "!" else "flow"
-        icon = VectorIcon(parent, kind, size=32, color=color, bg=CARD_BG)
-        icon.grid(row=row, column=1, sticky="nw", padx=(24, 0), pady=(20 if row == 0 else 14, 0))
-        return icon
+    def _usage_bar(self, lines):
+        # Reflect the two displayed numbers only. Never infer quota from the plan.
+        p = self.px
+        amounts = {}
+        for line in lines:
+            match = re.fullmatch(r"(已用流量|剩余流量)：(\d{1,15}) MB", line)
+            if match:
+                amounts[match[1]] = int(match[2])
+        if len(amounts) != 2 or not sum(amounts.values()):
+            self.meter.grid_remove()
+            return
+        self.used_share = amounts["已用流量"] / sum(amounts.values())
+        self.meter.grid(row=2, column=0, sticky="ew", pady=(p(8), 0))
+        self._paint_meter()
+
+    def _paint_meter(self, event=None):
+        p = self.px
+        c = self.meter
+        c.delete("all")
+        w = c.winfo_width()
+        if w < 10:
+            return
+        c.create_text(p(3), p(12), anchor="w", font=(FONT, -p(12)), fill=MUTED, text="已用占比")
+        c.create_text(
+            w - p(3),
+            p(12),
+            anchor="e",
+            font=(FONT, -p(13), "bold"),
+            fill=PRIMARY_HOVER,
+            text=f"{self.used_share:.1%}",
+        )
+        rounded(c, p(3), p(28), w - p(3), p(35), p(4), fill="#E6EDF3")
+        length = (w - 2 * p(3)) * self.used_share
+        if length >= 2:
+            rounded(c, p(3), p(28), p(3) + length, p(35), p(4), fill=PRIMARY)
 
     def _update_scroll_region(self, event=None):
-        bbox = self.canvas.bbox("all")
-        if bbox:
-            x1, y1, x2, y2 = bbox
-            bbox = (x1, y1, x2, y2 + 34)
-        self.canvas.configure(scrollregion=bbox)
-        if self.content.winfo_reqheight() <= self.canvas.winfo_height():
-            self.canvas.yview_moveto(0)
+        view = self.info_view
+        h = self.status_panel.winfo_reqheight()
+        view.configure(scrollregion=(0, 0, view.winfo_width(), h))
+        if h > view.winfo_height():
+            self.info_scroll.grid(row=1, column=1, sticky="ns", padx=(self.px(6), 0))
+        else:
+            self.info_scroll.grid_remove()
+            view.yview_moveto(0)
 
-    def _resize_content(self, event):
-        width = max(1, event.width)
-        self.canvas.itemconfigure(self.content_window, width=width)
-        if getattr(self, "account_history_expanded", False):
+    def _resize_content(self, event=None):
+        if self._layout_job is None:
+            self._layout_job = self.after_idle(self._layout_cards)
+
+    def _layout_cards(self):
+        self._layout_job = None
+        p = self.px
+        # Use the root width for the breakpoint; a scrollbar cannot flip it back.
+        wide = self.winfo_width() >= p(766)
+        w, h = self.canvas.winfo_width(), self.canvas.winfo_height()
+        if w < 20 or h < 20:
+            return
+        margin, gap, top = p(14 if w < p(818) else 20), p(14), p(94)
+        total = min(w, p(1100 if wide else 590))
+        left = (w - total) // 2
+        inner = total - 2 * margin
+        form_h = max(p(326), self.form_panel.winfo_reqheight() + p(43))
+        min_h = top + form_h + margin + (0 if wide else gap + p(186))
+        if h < min_h:
+            self.page_scrollbar.grid(row=0, column=1, sticky="ns")
+        else:
+            self.page_scrollbar.grid_remove()
+            self.canvas.yview_moveto(0)
+        page_h = max(min_h, h)
+        self.canvas.itemconfigure(self.content_window, width=w, height=page_h)
+        self.canvas.configure(scrollregion=(0, 0, w, page_h))
+        # Keep the two panels together when the window is maximized.
+        inset = max(0, (page_h - p(574 if wide else 916)) // 2)
+        self.banner.place(x=left, y=inset, width=total, height=top)
+        self.banner.coords(self.horizon, total - margin, top // 2)
+        room = total - margin - p(190)
+        artwork = next((pic for pic in self.banner_sizes.values() if pic.width() <= room), None)
+        self.banner.itemconfigure(self.horizon, image=artwork or "", state="normal" if artwork else "hidden")
+        body_h = page_h - top - margin - 2 * inset
+        top += inset
+        if wide:
+            col = (inner - gap) // 2
+            self.form_canvas.place(x=left + margin, y=top, width=col, height=min(body_h, p(390)))
+            self.status_canvas.place(x=left + margin + col + gap, y=top, width=inner - col - gap, height=body_h)
+        else:
+            self.form_canvas.place(x=left + margin, y=top, width=inner, height=form_h)
+            self.status_canvas.place(
+                x=left + margin, y=top + form_h + gap, width=inner, height=body_h - form_h - gap
+            )
+        self._wide = wide
+        if self.account_history_expanded:
             self.after_idle(self._place_account_history_overlay)
 
     def _on_mousewheel(self, event):
-        try:
-            if self.account_history_expanded and str(event.widget).startswith(str(self.account_history_panel)):
-                self.history_view.yview_scroll(-int(event.delta / 120), "units")
+        if self.grab_current():
+            return
+        move = -1 if event.delta > 0 else 1
+        if self.account_history_expanded and str(event.widget).startswith(str(self.account_history_panel)):
+            self.history_view.yview_scroll(move, "units")
+            return "break"
+        if str(event.widget).startswith(str(self.status_canvas)) and (
+            not self.page_scrollbar.winfo_ismapped() or self.canvas.yview()[1] >= 1
+        ):
+            start, end = self.info_view.yview()
+            if (move < 0 and start > 0) or (move > 0 and end < 1):
+                self.info_view.yview_scroll(move, "units")
                 return "break"
-            if self.canvas.winfo_height() < self.content.winfo_reqheight():
-                self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
-                if getattr(self, "account_history_expanded", False):
-                    self.after_idle(self._place_account_history_overlay)
-        except Exception:
-            pass
+        if self.page_scrollbar.winfo_ismapped():
+            self.canvas.yview_scroll(move, "units")
+            return "break"
 
     def focus_operator(self):
         self.operator_combo.focus_set()
@@ -2027,9 +2183,8 @@ class App(tk.Tk):
         self._run(label, lambda: self.client.login(account, password, operator, mode), connected_mode=mode)
 
     def logout(self):
-        account, operator = self._account(), self.operator_index()
         mode = self.last_mode
-        self._run("注销中，请稍候...", lambda: self.client.logout(account, operator, mode))
+        self._run("注销中，请稍候...", lambda: self.client.logout(mode=mode))
 
     def refresh(self):
         self._save_if_complete()
@@ -2041,9 +2196,6 @@ class App(tk.Tk):
     def detect(self):
         account, password, operator = self._account(), self._password(), self.operator_index()
         self._detect_timer = None
-        if not account:
-            self._set_result("请填写学号和密码", "等待查询")
-            return
         if self.save_var.get() and account and password:
             self._save_if_complete()
         self._run("正在检测登录状态...", lambda: self.client.detect(account, password, operator), quiet=True)
@@ -2101,7 +2253,7 @@ class App(tk.Tk):
         self._revision += 1
         self._pending = None
 
-    def _schedule_detection(self, delay):
+    def _schedule_detection(self, delay, startup=False):
         self._password_edited = False
         self._cancel_detection()
         self.logged_in = False
@@ -2109,7 +2261,7 @@ class App(tk.Tk):
         if not self._active:
             self._apply_connection_state(False)
         self._set_result("正在检测登录状态…" if self._account() else "请填写学号和密码", "等待查询")
-        if self._account():
+        if self._account() or startup:
             self._detect_timer = self.after(delay, self.detect)
 
     def _run(self, busy_text, func, quiet=False, connected_mode=None):
@@ -2170,15 +2322,16 @@ class App(tk.Tk):
         if warning:
             flow = warning
             if "半小时" in warning:
-                status = ("本机已联网" if logged_in else status) + "，自助服务账号已锁定"
+                status += "\n自助服务账号已锁定"
         self._set_busy(False, status)
         self.flow_msg_var.set(self._clean_flow(flow))
         self._settle_layout()
         if is_captcha_status(status):
             self.show_captcha_notice(extract_login_url_from_message(status))
-        elif not quiet and not warning and not (connected_mode and logged_in):
+        elif not quiet and not warning and not (connected_mode and logged_in) and not (
+                status in (ONLINE_TEXT, OFFLINE_TEXT) or status.endswith(SWITCH_TEXT)):
             # Logout can fail while the device is still online. Only explicit successes expire.
-            success = status == "已注销" or (logged_in and (
+            success = status.endswith(LOGOUT_DONE) or (logged_in and (
                 status == "流量已刷新" or status.startswith("套餐已刷新：")))
             self.show_notice(status, success=success)
 
@@ -2211,23 +2364,7 @@ class App(tk.Tk):
         return flow or "等待登录结果"
 
     def _settle_layout(self):
-        self.after_idle(self._grow_to_content)
         self.after_idle(self._update_scroll_region)
-
-    def _grow_to_content(self):
-        self.update_idletasks()
-        req_h = self.content.winfo_reqheight() + 32
-        max_h = self.winfo_screenheight() - 80
-        cur_w, cur_h = self.winfo_width(), self.winfo_height()
-        new_h = max(cur_h, min(max_h, req_h))
-        if new_h > cur_h and self.state() == "normal":
-            x, y = self.winfo_x(), self.winfo_y()
-            if 0 <= y < self.winfo_screenheight() and x >= 0:
-                y = max(0, min(y, max_h - new_h + 10))
-                self.geometry(f"{cur_w}x{new_h}+{x}+{y}")
-            else:
-                self.geometry(f"{cur_w}x{new_h}")
-        self._update_scroll_region()
 
     def _load_config(self):
         try:
@@ -2316,258 +2453,139 @@ class App(tk.Tk):
             temp_path.unlink(missing_ok=True)
 
     def show_notice(self, message, *, success=False):
-        self._modal("提示", str(message), confirm_text="确定" if success else "关闭",
-                    cancel_text=None, kind="notice", auto_close_ms=1000 if success else None)
-
-    def _create_modal_overlay(self):
-        self.update_idletasks()
-        overlay = tk.Canvas(self, bg=self.cget("bg"), highlightthickness=0, bd=0)
-        overlay.place(x=0, y=0, relwidth=1, relheight=1)
-        overlay.tk.call("raise", overlay._w)
-        shade = None
-        photo = self._modal_background_photo()
-        if photo:
-            overlay._mask_photo = photo
-            overlay.create_image(0, 0, image=photo, anchor="nw")
-        else:
-            shade = overlay.create_rectangle(0, 0, 1, 1, fill="#9CA3AF", outline="")
-        return overlay, shade
-
-    def _modal_background_photo(self):
-        if Image is None or ImageGrab is None or ImageTk is None:
-            return None
-        try:
-            x = self.winfo_rootx()
-            y = self.winfo_rooty()
-            w = max(1, self.winfo_width())
-            h = max(1, self.winfo_height())
-            shot = ImageGrab.grab(bbox=(x, y, x + w, y + h)).convert("RGB")
-            smoke = Image.new("RGB", shot.size, "#9CA3AF")
-            dimmed = Image.blend(shot, smoke, 0.50)
-            dimmed = Image.blend(dimmed, Image.new("RGB", shot.size, "#111827"), 0.20)
-            return ImageTk.PhotoImage(dimmed)
-        except Exception as exc:
-            diag_log("Modal background capture failed", error=safe_error_message(exc), raw_error=repr(exc))
-            return None
+        self._modal(
+            "提示",
+            str(message),
+            confirm_text="确定" if success else "关闭",
+            cancel_text=None,
+            kind="notice",
+            auto_close_ms=1000 if success else None,
+        )
 
     def show_captcha_notice(self, login_url):
         login_url = login_url or self.client.login_page_url()
-        title = "需要网页端验证"
-        message = "已触发随机验证码，请前往网页端验证登录。"
-
-        overlay, shade = self._create_modal_overlay()
-        w = min(560, max(460, self.winfo_width() - 140))
-        box = RoundedCanvas(overlay, radius=24, fill=CARD_BG, outline="#DDE7EF", width=1, height=300)
-        box_window = overlay.create_window(self.winfo_width() / 2, self.winfo_height() / 2,
-                                           window=box, width=w, height=300)
-        inner = tk.Frame(box, bg=CARD_BG)
-        win = box.create_window((1, 1), window=inner, anchor="nw")
-        box.bind("<Configure>", lambda e: box.itemconfigure(win, width=max(2, e.width - 2), height=max(2, e.height - 2)), add=True)
-        inner.grid_columnconfigure(0, weight=1)
-
-        closed = {"value": False}
-
-        def close():
-            if closed["value"]:
-                return
-            closed["value"] = True
-            try:
-                overlay.grab_release()
-            except Exception:
-                pass
-            overlay.destroy()
-
-        close_btn = tk.Button(inner, text="×", command=close, bg=CARD_BG, fg=MUTED, bd=0,
-                              activebackground=CARD_BG, activeforeground=TEXT,
-                              font=("Microsoft YaHei UI", 18, "bold"), cursor="hand2")
-        close_btn.grid(row=0, column=0, sticky="ne", padx=20, pady=(14, 0))
-
-        VectorIcon(inner, "notice", size=66, color="#F59E0B", bg=CARD_BG).grid(row=1, column=0, pady=(0, 8))
-        tk.Label(inner, text=title, bg=CARD_BG, fg=TEXT,
-                 font=("Microsoft YaHei UI", 18, "bold")).grid(row=2, column=0, sticky="ew", padx=42, pady=(0, 10))
-        tk.Label(inner, text=message, bg=CARD_BG, fg="#1E293B",
-                 font=("Microsoft YaHei UI", 12), justify="center",
-                 wraplength=max(300, w - 90)).grid(row=3, column=0, sticky="ew", padx=42, pady=(0, 8))
-        tk.Label(inner, text=login_url, bg=CARD_BG, fg=MUTED,
-                 font=("Microsoft YaHei UI", 9), justify="center",
-                 wraplength=max(300, w - 90)).grid(row=4, column=0, sticky="ew", padx=42, pady=(0, 20))
-
-        btn_row = tk.Frame(inner, bg=CARD_BG)
-        btn_row.grid(row=5, column=0, sticky="ew", padx=38, pady=(0, 30))
-        btn_row.grid_columnconfigure(0, weight=1)
-        btn_row.grid_columnconfigure(1, weight=1)
-
-        def open_page():
-            try:
-                webbrowser.open(login_url)
-            finally:
-                close()
 
         def copy_url():
-            try:
-                self.clipboard_clear()
-                self.clipboard_append(login_url)
-                self.update()
-            finally:
-                close()
+            self.clipboard_clear()
+            self.clipboard_append(login_url)
+            self.update()
 
-        RoundButton(btn_row, "前往网页端", open_page, PRIMARY, "#FFFFFF",
-                    hover=PRIMARY_HOVER, outline=PRIMARY, height=46, radius=10,
-                    font_size=12).grid(row=0, column=0, sticky="ew", padx=(0, 10))
-        RoundButton(btn_row, "复制登录页链接", copy_url, "#F8FBFF", BLUE,
-                    hover=SOFT_BLUE, outline="#8BB7FF", height=46, radius=10,
-                    font_size=12).grid(row=0, column=1, sticky="ew", padx=(10, 0))
-
-        def layout(event=None):
-            if shade:
-                overlay.coords(shade, 0, 0, overlay.winfo_width(), overlay.winfo_height())
-            final_h = min(max(300, inner.winfo_reqheight() + 2), max(300, overlay.winfo_height() - 90))
-            overlay.itemconfigure(box_window, width=w, height=final_h)
-            overlay.coords(box_window, overlay.winfo_width() / 2, overlay.winfo_height() / 2)
-
-        overlay.bind("<Configure>", layout, add=True)
-        overlay.bind("<Escape>", lambda event: close())
-        self.update_idletasks()
-        layout()
-        overlay.focus_set()
-        overlay.grab_set()
+        self._modal(
+            "需要网页端验证",
+            "已触发随机验证码，请前往网页端验证登录。\n\n" + login_url,
+            "前往网页端",
+            "复制登录页链接",
+            lambda: webbrowser.open(login_url),
+            kind="captcha",
+            alternative=copy_url,
+        )
 
     def _close_and_save(self):
         self._save_if_complete()
         self.destroy()
 
     def confirm_exit(self):
-        self._modal("退出应用？", "确定要退出天科校园网吗", confirm_text="退出",
-                    cancel_text="取消", on_confirm=self._close_and_save, kind="exit")
-
-    def _modal(self, title, message, confirm_text="\u786e\u5b9a", cancel_text="\u53d6\u6d88", on_confirm=None,
-               kind="notice", auto_close_ms=None):
-        message = str(message or "")
-
-        overlay, shade = self._create_modal_overlay()
-        w = min(520, max(430, self.winfo_width() - 160))
-        box = RoundedCanvas(overlay, radius=22, fill=CARD_BG, outline="#DDE7EF", width=1, height=320)
-        box_window = overlay.create_window(self.winfo_width() / 2, self.winfo_height() / 2,
-                                           window=box, width=w, height=320)
-
-        inner = tk.Frame(box, bg=CARD_BG)
-        win = box.create_window((1, 1), window=inner, anchor="nw")
-        box.bind(
-            "<Configure>",
-            lambda e: box.itemconfigure(win, width=max(2, e.width - 2), height=max(2, e.height - 2)),
-            add=True,
+        self._modal(
+            "退出应用？",
+            "确定要退出天科校网吗？",
+            confirm_text="退出",
+            cancel_text="取消",
+            on_confirm=self._close_and_save,
+            kind="exit",
         )
-        inner.grid_columnconfigure(0, weight=1)
 
-        VectorIcon(inner, "exit" if kind == "exit" else "notice",
-                   size=72, color=PRIMARY, bg=CARD_BG).grid(row=0, column=0, pady=(28, 10))
-        tk.Label(
-            inner,
-            text=title,
+    def _modal(
+        self,
+        title,
+        message,
+        confirm_text="确定",
+        cancel_text="取消",
+        on_confirm=None,
+        kind="notice",
+        auto_close_ms=None,
+        alternative=None,
+    ):
+        # Draw the dialog locally. Never capture the desktop or credentials.
+        p = self.px
+        overlay = tk.Frame(self, bg="#DDE7EF")
+        overlay.place(relwidth=1, relheight=1)
+        overlay.lift()
+        box = RoundedCanvas(overlay, radius=p(16))
+        body = tk.Frame(box, bg=CARD_BG)
+        body.place(x=p(22), y=p(20), relwidth=1, relheight=1, width=-p(44), height=-p(40))
+        body.columnconfigure(0, weight=1)
+        body.rowconfigure(1, weight=1)
+        self._heading(body, title).grid(row=0, column=0, sticky="w")
+        text_frame = tk.Frame(body, bg=CARD_BG)
+        text_frame.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=p(14))
+        detail = tk.Text(
+            text_frame,
             bg=CARD_BG,
-            fg=TEXT,
-            font=("Microsoft YaHei UI", 18, "bold"),
-        ).grid(row=1, column=0, sticky="ew", padx=38, pady=(0, 12))
-
-        msg_label = tk.Label(
-            inner,
-            text=message,
-            bg=CARD_BG,
-            fg="#1E293B",
-            font=("Microsoft YaHei UI", 12),
-            justify="center",
-            wraplength=max(280, w - 90),
+            fg=MUTED,
+            wrap="char",
+            height=1,
+            width=1,
+            bd=0,
+            highlightthickness=0,
+            font=(FONT, -p(14)),
+            takefocus=False,
         )
-        # Constrain long gateway messages so the close button always stays visible.
-        if kind == "notice" and msg_label.winfo_reqheight() > self.minsize()[1] - 420:
-            msg_label.destroy()
-            body = tk.Frame(inner, bg=CARD_BG)
-            body.grid(row=2, column=0, sticky="ew", padx=36, pady=(0, 26))
-            font = tkfont.Font(family="Microsoft YaHei UI", size=12)
-            detail = tk.Text(body, wrap="char", bg=CARD_BG, fg=TEXT, bd=0, highlightthickness=0,
-                             width=1, height=max(2, 240 // font.metrics("linespace")),
-                             font=font, takefocus=False)
-            detail._message_font = font
-            scroll = ttk.Scrollbar(body, orient="vertical", command=detail.yview)
-            detail.insert("1.0", message)
-            detail.configure(state="disabled", yscrollcommand=scroll.set)
-            scroll.pack(side="right", fill="y")
-            detail.pack(side="left", fill="both", expand=True)
-        else:
-            msg_label.grid(row=2, column=0, sticky="ew", padx=42, pady=(0, 26))
+        detail.insert("1.0", str(message))
+        detail.configure(state="disabled")
+        scroll = ttk.Scrollbar(text_frame, orient="vertical", command=detail.yview)
 
-        btn_row = tk.Frame(inner, bg=CARD_BG)
-        btn_row.grid(row=3, column=0, sticky="ew", padx=38, pady=(0, 30))
-        if cancel_text:
-            btn_row.grid_columnconfigure(0, weight=1)
-            btn_row.grid_columnconfigure(1, weight=1)
-        else:
-            btn_row.grid_columnconfigure(0, weight=1)
+        def sync(lo, hi):
+            if float(lo) > 0 or float(hi) < 1:
+                scroll.pack(side="right", fill="y", before=detail)
+            else:
+                scroll.pack_forget()
+            scroll.set(lo, hi)
 
-        closed = {"value": False}
+        detail.pack(side="left", expand=True, fill="both")
+        detail.configure(yscrollcommand=sync)
+        actions = tk.Frame(body, bg=CARD_BG)
+        actions.grid(row=2, column=0, columnspan=2, sticky="ew")
 
-        def close(confirm=False):
-            if closed["value"]:
-                return
-            closed["value"] = True
-            try:
+        def close(callback=None):
+            if overlay.winfo_exists():
                 overlay.grab_release()
-            except Exception:
-                pass
-            overlay.destroy()
-            if confirm and on_confirm:
-                on_confirm()
+                overlay.destroy()
+                if callback:
+                    callback()
 
         if cancel_text:
-            cancel = RoundButton(
-                btn_row,
-                cancel_text,
-                lambda: close(False),
-                "#F8FBFF",
-                BLUE,
-                hover=SOFT_BLUE,
-                outline="#8BB7FF",
-                height=46,
-                radius=10,
-                font_size=12,
+            actions.columnconfigure(0, weight=1, uniform="buttons")
+            RoundButton(
+                actions, cancel_text, lambda: close(alternative), FIELD, TEXT, SOFT, BORDER, height=38
+            ).grid(row=0, column=0, sticky="ew", padx=(0, p(8)))
+            overlay.bind("<Escape>", lambda e: close())
+        if alternative:
+            RoundButton(body, "×", close, CARD_BG, MUTED, FIELD, width=30, height=30, font_size=19).grid(
+                row=0, column=1, sticky="e"
             )
-            cancel.grid(row=0, column=0, sticky="ew", padx=(0, 10))
-            ok_col = 1
-        else:
-            ok_col = 0
-
+        actions.columnconfigure(1, weight=1, uniform="buttons")
         ok = RoundButton(
-            btn_row,
-            confirm_text,
-            lambda: close(True),
-            PRIMARY,
-            "#FFFFFF",
-            hover=PRIMARY_HOVER,
-            outline=PRIMARY,
-            height=46,
-            radius=10,
-            font_size=12,
+            actions, confirm_text, lambda: close(on_confirm), PRIMARY, CARD_BG, PRIMARY_HOVER, height=38
         )
-        ok.grid(row=0, column=ok_col, sticky="ew", padx=(10 if cancel_text else 0, 0))
+        ok.grid(row=0, column=1, sticky="ew")
+        if auto_close_ms:
+            overlay.after(auto_close_ms, close)
+            overlay.bind("<Escape>", lambda e: close())
 
-        def layout(event=None):
-            if shade:
-                overlay.coords(shade, 0, 0, overlay.winfo_width(), overlay.winfo_height())
-            final_h = min(max(270, inner.winfo_reqheight() + 2), max(270, overlay.winfo_height() - 90))
-            overlay.itemconfigure(box_window, width=w, height=final_h)
-            overlay.coords(box_window, overlay.winfo_width() / 2, overlay.winfo_height() / 2)
+        def fit(e):
+            width = min(p(448), e.width - p(32))
+            font = tkfont.Font(font=detail.cget("font"))
+            lines = sum(1 + font.measure(line) // max(1, width - p(64)) for line in str(message).splitlines())
+            height = min(e.height - p(32), p(400), p(156) + max(2, lines) * font.metrics("linespace"))
+            box.place(relx=0.5, rely=0.5, anchor="center", width=width, height=height)
 
-        overlay.bind("<Configure>", layout, add=True)
-        if cancel_text or auto_close_ms:
-            overlay.bind("<Escape>", lambda event: close(False))
-        overlay.bind("<Return>", lambda event: close(True))
-        self.update_idletasks()
-        layout()
-        overlay.focus_set()
+        overlay.bind("<Configure>", fit)
+        if cancel_text:
+            for button in actions.winfo_children():
+                button.bind("<Escape>", lambda e: close())
         overlay.grab_set()
         ok.focus_set()
-        if auto_close_ms and not cancel_text and kind != "exit":
-            overlay.after(auto_close_ms, lambda: close(False))
+
 
 def get_local_ipv4(target_host=None):
     if target_host:
