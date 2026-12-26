@@ -1,4 +1,5 @@
 import json
+import http.client
 import html
 import hashlib
 from queue import SimpleQueue
@@ -276,7 +277,9 @@ class UnicomWifi:
             body = urlencode(form).encode("utf-8")
         with self.opener.open(Request(url, data=body, headers=headers), timeout=timeout) as response:
             final = urlparse(response.geturl())
-            if url == PORTAL_HOST + "/" and final.hostname == portal_hostname(PORTAL_HOST):
+            if url == PORTAL_HOST + "/":
+                if response.status != 200 or final.hostname != portal_hostname(PORTAL_HOST):
+                    return ""
                 self.portal_query = final.query
             if url.startswith(self.host + "/"):
                 self.uss_path = final.path
@@ -409,49 +412,97 @@ class UnicomWifi:
         uid = extract_drcom_uid(page).strip()
         return uid, portal_ipv4(page, local_ip, self.portal_query)
 
-    def _device_online(self, ip):
-        url = f"{self.host}/dashboard/getOnlineList?t={time.time()}&order=asc&_={int(time.time()*1000)}"
-        devices = json.loads(self.get(url, timeout=8))
-        return any(isinstance(row, dict) and row.get("ip") == ip for row in devices)
+    @staticmethod
+    def _internet_available(local_ip):
+        # Use the interface that routes to the portal. No USS cookies, proxy or redirects.
+        conn = http.client.HTTPConnection("www.msftconnecttest.com", timeout=2,
+                                          source_address=(local_ip, 0))
+        try:
+            conn.request("GET", "/connecttest.txt", headers={"Cache-Control": "no-cache"})
+            response = conn.getresponse()
+            return response.status == 200 and response.read(64).strip() == b"Microsoft Connect Test"
+        except (OSError, http.client.HTTPException):
+            return False
+        finally:
+            conn.close()
+
+    def _confirm_session(self, expected, target, local_ip):
+        # The portal can acknowledge login before the session becomes visible.
+        # Only poll read-only endpoints. Never replay credentials while waiting.
+        status = "网关尚未确认本机在线，请稍后重试联网"
+        for delay in (0.4, 0.7, 1.1):
+            time.sleep(delay)
+            uid, ip = self._portal_session("")
+            if uid and uid.lower() != expected:
+                return False, "网关显示其他账号或线路在线，请核对账号"
+            if ip and ip != target:
+                return False, "网关地址已变化，请重新点击联网"
+            if not uid or not ip:
+                status = "网关尚未确认本机在线，请稍后重试联网"
+                continue
+            if self._internet_available(local_ip):
+                return True, ""
+            status = "网关显示本机在线，外网检测未通过，可刷新或重试联网"
+        return False, status
 
     def unicom(self, action, account, password=""):
         account = unicom_student(account)
-        if not account and action != "logout":
+        if not account:
             return "请填写学号", "等待查询", False
-        ip = get_route_ipv4(portal_hostname(PORTAL_HOST))
-        uid, ip = self._portal_session(ip)
-        current = uid.lower() == (account + "@unicom").lower()
-        if action == "logout":
+        local_ip = get_route_ipv4(portal_hostname(PORTAL_HOST))
+        uid, ip = self._portal_session("")
+        if action in ("login", "logout") and not ip:
+            time.sleep(0.6)
+            uid, ip = self._portal_session("")
+        expected = (account + "@unicom").lower()
+        current = uid.lower() == expected
+        if action in ("login", "logout"):
             if uid and not current:
-                return "本机在线账号或线路与所选不符，请切换后注销", "请核对学号及联网方式", False
+                return "本机在线账号或线路与所选不符，请核对后操作", "请核对学号及联网方式", False
+            if not ip:
+                return "未取得校园网侧 IP，请稍后重试", "请检查路由器或 WiFi 连接", False
+        if action == "logout":
             if current:
                 try:
                     self.get(self.unbind_url(ip, account), timeout=4)
                 except Exception:
                     pass  # The Radius logout is independent of MAC binding.
-            reply = self.get(self.logout_url(ip, 1))
-            if portal_success(reply, "注销成功"):
-                return "已注销", "等待登录结果", False
-            return logout_failure(reply), f"本次注销 IP：{ip}", True
+            try:
+                reply = self.get(self.logout_url(ip, 1))
+                if portal_success(reply, "注销成功"):
+                    return "已注销", "等待登录结果", False
+                failure = logout_failure(reply)
+            except Exception as exc:
+                failure = "注销请求异常：" + type(exc).__name__
+            after_uid, after_ip = self._portal_session("")
+            active = (after_uid.lower() == expected and after_ip == ip
+                      and self._internet_available(local_ip))
+            state = "复查仍在线" if active else "未确认本机联网，可直接重试联网"
+            return f"{failure}，{state}", f"本次注销 IP：{ip}", active
 
-        if action == "login" and uid and not current:
-            return "本机已有其他账号或线路在线，请先注销", "等待切换账号", False
-        signed_in = already = False
-        if action == "login" and not current:
-            reply = self.get(self.login_url(ip, account, password, 1))
-            signed_in = portal_success(reply, "认证成功")
-            already = not signed_in and is_already_online(reply)
-            if not signed_in and not already:
+        active = bool(current and ip and self._internet_available(local_ip))
+        problem_status = ""
+        if current and not active:
+            problem_status = ("网关显示本机在线，外网检测未通过，可刷新或重试联网"
+                              if ip else "未取得校园网侧 IP，请刷新")
+        submitted = action == "login" and not active
+        if submitted:
+            try:
+                reply = self.get(self.login_url(ip, account, password, 1))
+            except (OSError, http.client.HTTPException):
+                # The server may have received a request whose reply was lost.
+                reply = None
+            if reply is not None and not portal_success(reply, "认证成功") and not is_already_online(reply):
                 return login_failure(reply, password, ip), "未联网，暂不查询套餐", False
+            active, problem_status = self._confirm_session(expected, ip, local_ip)
+            if not active and reply is None:
+                problem_status = "未收到认证响应，" + problem_status
 
         dashboard = ""
         problem = ""
-        listed = False
         if password:
             try:
                 dashboard = self.query_uss_flow(account, password)
-                if not uid and not signed_in and unicom_student(parse_plan(dashboard).get("账号", "")) == account:
-                    listed = self._device_online(ip)
             except RuntimeError as exc:
                 problem = str(exc)
             except Exception:
@@ -463,14 +514,13 @@ class UnicomWifi:
             detail = f"账号：{account}\n状态：未知\n查询提示：{problem}"
         if uid and not current:
             return "本机在线账号或线路与所选不符，请核对学号和联网方式", detail, False
-        if current or signed_in or listed:
-            title = "登录成功" if signed_in else "当前账号已连接"
+        if active:
+            title = "登录成功" if submitted else "当前账号已连接"
             if action == "refresh":
                 title = "套餐已刷新" if dashboard and not problem else "本机已连接，套餐查询未完成"
             return f"{title}：设备 IP {ip}", detail, True
-        if already:
-            return "账号已在线，未能确认本机连接", detail, False
-        return f"未检测到本机登录：设备 IP {ip}", detail, False
+        return problem_status or "未检测到本机登录", detail, False
+
 
 class CampusClient:
     def __init__(self):
@@ -2120,14 +2170,17 @@ class App(tk.Tk):
         if warning:
             flow = warning
             if "半小时" in warning:
-                status = ("本机已联网" if logged_in else "联网状态请以网关为准") + "，自助服务账号已锁定"
+                status = ("本机已联网" if logged_in else status) + "，自助服务账号已锁定"
         self._set_busy(False, status)
         self.flow_msg_var.set(self._clean_flow(flow))
         self._settle_layout()
         if is_captcha_status(status):
             self.show_captcha_notice(extract_login_url_from_message(status))
         elif not quiet and not warning and not (connected_mode and logged_in):
-            self.show_notice(status)
+            # Logout can fail while the device is still online. Only explicit successes expire.
+            success = status == "已注销" or (logged_in and (
+                status == "流量已刷新" or status.startswith("套餐已刷新：")))
+            self.show_notice(status, success=success)
 
     def _apply_connection_state(self, logged_in):
         if logged_in:
@@ -2262,9 +2315,9 @@ class App(tk.Tk):
         finally:
             temp_path.unlink(missing_ok=True)
 
-    def show_notice(self, message):
-        self._modal("提示", str(message), confirm_text="确定", cancel_text=None, on_confirm=None, kind="notice",
-                    auto_close_ms=1000)
+    def show_notice(self, message, *, success=False):
+        self._modal("提示", str(message), confirm_text="确定" if success else "关闭",
+                    cancel_text=None, kind="notice", auto_close_ms=1000 if success else None)
 
     def _create_modal_overlay(self):
         self.update_idletasks()
@@ -2425,7 +2478,23 @@ class App(tk.Tk):
             justify="center",
             wraplength=max(280, w - 90),
         )
-        msg_label.grid(row=2, column=0, sticky="ew", padx=42, pady=(0, 26))
+        # Constrain long gateway messages so the close button always stays visible.
+        if kind == "notice" and msg_label.winfo_reqheight() > self.minsize()[1] - 420:
+            msg_label.destroy()
+            body = tk.Frame(inner, bg=CARD_BG)
+            body.grid(row=2, column=0, sticky="ew", padx=36, pady=(0, 26))
+            font = tkfont.Font(family="Microsoft YaHei UI", size=12)
+            detail = tk.Text(body, wrap="char", bg=CARD_BG, fg=TEXT, bd=0, highlightthickness=0,
+                             width=1, height=max(2, 240 // font.metrics("linespace")),
+                             font=font, takefocus=False)
+            detail._message_font = font
+            scroll = ttk.Scrollbar(body, orient="vertical", command=detail.yview)
+            detail.insert("1.0", message)
+            detail.configure(state="disabled", yscrollcommand=scroll.set)
+            scroll.pack(side="right", fill="y")
+            detail.pack(side="left", fill="both", expand=True)
+        else:
+            msg_label.grid(row=2, column=0, sticky="ew", padx=42, pady=(0, 26))
 
         btn_row = tk.Frame(inner, bg=CARD_BG)
         btn_row.grid(row=3, column=0, sticky="ew", padx=38, pady=(0, 30))
@@ -2489,7 +2558,8 @@ class App(tk.Tk):
             overlay.coords(box_window, overlay.winfo_width() / 2, overlay.winfo_height() / 2)
 
         overlay.bind("<Configure>", layout, add=True)
-        overlay.bind("<Escape>", lambda event: close(False))
+        if cancel_text or auto_close_ms:
+            overlay.bind("<Escape>", lambda event: close(False))
         overlay.bind("<Return>", lambda event: close(True))
         self.update_idletasks()
         layout()

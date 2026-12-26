@@ -69,6 +69,49 @@ final class Unicom {
         return portalIpv4(page, localIp);
     }
 
+    static final class Session {
+        final String uid, ip;
+
+        Session(String uid, String ip) {
+            this.uid = uid;
+            this.ip = ip;
+        }
+
+        boolean matches(String account) {
+            return uid.equalsIgnoreCase(account + "@unicom");
+        }
+    }
+
+    interface Checks {
+        Session readSession();
+        boolean internetAvailable();
+        void waitForSession(int millis) throws InterruptedException;
+    }
+
+    static final String NO_INTERNET = "网关显示本机在线，外网检测未通过，可刷新或重试联网";
+
+    // Empty only when a fresh portal session and the bound network both agree.
+    static String confirmSession(Checks checks, String account, String target) throws InterruptedException {
+        String status = "";
+        for (int delay : new int[]{400, 700, 1100}) {
+            checks.waitForSession(delay);
+            Session after = checks.readSession();
+            if (!after.uid.isEmpty() && !after.matches(account)) {
+                return "网关显示其他账号或线路在线，请核对账号";
+            }
+            if (!after.ip.isEmpty() && !target.equals(after.ip)) {
+                return "网关地址已变化，请重新点击联网";
+            }
+            if (after.uid.isEmpty() || after.ip.isEmpty()) {
+                status = "网关尚未确认本机在线，请稍后重试联网";
+                continue;
+            }
+            if (checks.internetAvailable()) return "";
+            status = NO_INTERNET;
+        }
+        return status;
+    }
+
     static String loginUrl(String ip, String account, String password) throws Exception {
         return PORTAL + "login?callback=dr1009&login_method=1&user_account="
                 + URLEncoder.encode(",0," + student(account) + "@unicom", "UTF-8")
