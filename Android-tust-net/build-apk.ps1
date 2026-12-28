@@ -1,9 +1,10 @@
 param(
-    [string]$AndroidSdk = "D:\android_studio\Sdk",
-    [string]$JavaHome = "D:\android_studio\install\jbr"
+    [string]$AndroidSdk = $env:ANDROID_HOME,
+    [string]$JavaHome = $env:JAVA_HOME
 )
 
 $ErrorActionPreference = "Stop"
+if (-not $env:TUST_SIGNING_PASSWORD) { throw "Set TUST_SIGNING_PASSWORD before building." }
 
 $ProjectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $AppRoot = Join-Path $ProjectRoot "app"
@@ -74,8 +75,8 @@ Invoke-Checked $Aapt2 @(
     "--java", $GenDir,
     "--min-sdk-version", "23",
     "--target-sdk-version", "35",
-    "--version-code", "3",
-    "--version-name", "1.3",
+    "--version-code", "4",
+    "--version-name", "1.4",
     "-o", $UnsignedResApk,
     $ResZip
 )
@@ -113,8 +114,8 @@ if (-not (Test-Path -LiteralPath $Keystore)) {
         "-genkeypair",
         "-v",
         "-keystore", $Keystore,
-        "-storepass", "android",
-        "-keypass", "android",
+        "-storepass:env", "TUST_SIGNING_PASSWORD",
+        "-keypass:env", "TUST_SIGNING_PASSWORD",
         "-alias", "androiddebugkey",
         "-keyalg", "RSA",
         "-keysize", "2048",
@@ -126,8 +127,8 @@ if (-not (Test-Path -LiteralPath $Keystore)) {
 Invoke-Checked $ApkSigner @(
     "sign",
     "--ks", $Keystore,
-    "--ks-pass", "pass:android",
-    "--key-pass", "pass:android",
+    "--ks-pass", "env:TUST_SIGNING_PASSWORD",
+    "--key-pass", "env:TUST_SIGNING_PASSWORD",
     "--out", $FinalApk,
     $AlignedApk
 )

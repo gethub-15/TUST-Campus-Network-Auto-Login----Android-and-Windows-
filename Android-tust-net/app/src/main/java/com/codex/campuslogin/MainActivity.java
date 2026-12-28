@@ -4,7 +4,6 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
-import android.content.SharedPreferences;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Path;
@@ -96,7 +95,7 @@ public class MainActivity extends Activity {
     private String pendingError;
     private static final String ERROR_STATE = "pendingError";
     private ImageButton passwordToggleButton;
-    private SharedPreferences prefs;
+    private SecureSettings prefs;
     private boolean passwordVisible = false;
     private boolean operationRunning;
     private boolean checkSelectedAccount;
@@ -108,8 +107,10 @@ public class MainActivity extends Activity {
         if (CookieHandler.getDefault() == null) {
             CookieHandler.setDefault(new CookieManager(null, CookiePolicy.ACCEPT_ALL));
         }
-        prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         buildUi();
+        prefs = new SecureSettings(getSharedPreferences(PREFS, MODE_PRIVATE),
+                () -> runOnUiThread(() -> showErrorNotice(
+                        "本机账号加密存储不可用。旧版记录可能尚未完成加密，本次更改无法保存。请解锁设备并重启应用。")));
         loadSettings();
         observedOperator = selectedOperator();
         operatorSpinner.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
@@ -531,15 +532,20 @@ public class MainActivity extends Activity {
     }
 
     private void deleteSavedAccount(String account) {
+        LinkedHashMap<String, AccountRecord> before = new LinkedHashMap<>(savedAccounts);
         if (savedAccounts.remove(account) == null) return;
         String legacy = prefs.getString("account", "");
         String current = prefs.getString("current_account", legacy);
-        SharedPreferences.Editor edit = prefs.edit().putString("accounts_json", serializeAccounts());
+        SecureSettings.Editor edit = prefs.edit().putString("accounts_json", serializeAccounts());
         if (account.equals(legacy)) {
             edit.remove("account").remove("password").remove("operator");
         }
         if (account.equals(current)) edit.putString("current_account", "");
-        edit.apply();
+        if (!edit.apply()) {
+            savedAccounts.clear();
+            savedAccounts.putAll(before);
+            return;
+        }
         if (!account.equals(textOf(accountInput))) return;
 
         // Clear the form without selecting, authenticating or disconnecting another account.

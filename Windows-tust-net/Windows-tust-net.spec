@@ -6,13 +6,13 @@ from PyInstaller.utils.win32.versioninfo import (
 )
 
 version_info = VSVersionInfo(
-    ffi=FixedFileInfo(filevers=(1, 3, 0, 0), prodvers=(1, 3, 0, 0),
+    ffi=FixedFileInfo(filevers=(1, 4, 0, 0), prodvers=(1, 4, 0, 0),
                       mask=0x3f, flags=0, OS=0x40004, fileType=1, subtype=0, date=(0, 0)),
     kids=[StringFileInfo([StringTable("080404B0", [
         StringStruct("ProductName", "天科校网"),
         StringStruct("FileDescription", "天津科技大学校园网一键登录"),
-        StringStruct("FileVersion", "1.3.0.0"),
-        StringStruct("ProductVersion", "1.3"),
+        StringStruct("FileVersion", "1.4.0.0"),
+        StringStruct("ProductVersion", "1.4"),
     ])]), VarFileInfo([VarStruct("Translation", [2052, 1200])])],
 )
 

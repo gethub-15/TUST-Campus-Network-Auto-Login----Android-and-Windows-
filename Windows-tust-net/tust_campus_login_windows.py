@@ -45,6 +45,76 @@ DIAG_LOG_PATH = Path.home() / "Desktop" / "tust_campus_diag.log"
 DIAG_LOG_ENABLED = False
 
 
+class _DataBlob(ctypes.Structure):
+    _fields_ = [("size", ctypes.c_uint32), ("ptr", ctypes.c_void_p)]
+
+
+def _dpapi(raw, *, decrypt=False):
+    """Current Windows user only, with no plaintext fallback."""
+    if sys.platform != "win32":
+        raise OSError("需要 Windows 用户密钥")
+    api = ctypes.WinDLL("crypt32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    fn = api.CryptUnprotectData if decrypt else api.CryptProtectData
+    blob_ptr = ctypes.POINTER(_DataBlob)
+    fn.argtypes = (blob_ptr, ctypes.c_void_p, blob_ptr, ctypes.c_void_p,
+                   ctypes.c_void_p, ctypes.c_uint32, blob_ptr)
+    fn.restype = ctypes.c_int
+    kernel.LocalFree.argtypes = (ctypes.c_void_p,)
+    kernel.LocalFree.restype = ctypes.c_void_p
+    buf = ctypes.create_string_buffer(raw)
+    src = _DataBlob(len(raw), ctypes.addressof(buf))
+    dst = _DataBlob()
+    try:
+        # CRYPTPROTECT_UI_FORBIDDEN, without CRYPTPROTECT_LOCAL_MACHINE.
+        if not fn(ctypes.byref(src), None, None, None, None, 1, ctypes.byref(dst)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return ctypes.string_at(dst.ptr, dst.size)
+    finally:
+        ctypes.memset(src.ptr, 0, src.size)
+        if dst.ptr:
+            ctypes.memset(dst.ptr, 0, dst.size)
+            kernel.LocalFree(dst.ptr)
+
+
+def read_accounts(path):
+    obj = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(obj, dict):
+        raise ValueError("无法识别账号文件")
+    legacy = "protection" not in obj and "ciphertext" not in obj
+    if not legacy:
+        if obj.get("protection") != "dpapi-user-v1" or not isinstance(obj.get("ciphertext"), str):
+            raise ValueError("不支持的加密格式")
+        raw = _dpapi(base64.b64decode(obj["ciphertext"], validate=True), decrypt=True)
+        obj = json.loads(raw.decode("utf8"))
+    if not isinstance(obj, dict) or not ("account" in obj or "accounts" in obj):
+        raise ValueError("账号文件缺少字段")
+    if not isinstance(obj.get("accounts", {}), (dict, list)):
+        raise ValueError("账号列表损坏")
+    return obj, legacy
+
+
+def save_accounts(path, record):
+    import tempfile
+    raw = json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf8")
+    encrypted = _dpapi(raw)
+    if _dpapi(encrypted, decrypt=True) != raw:
+        raise OSError("加密保存校验失败")
+    envelope = {"protection": "dpapi-user-v1", "ciphertext": base64.b64encode(encrypted).decode("ascii")}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="ascii", dir=path.parent, delete=False) as f:
+            temp_path = Path(f.name)
+            json.dump(envelope, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp_path, path)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+
+
 def enable_dpi_awareness():
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(2)
@@ -1115,7 +1185,7 @@ def work_area():
     return 0, 0, root.winfo_screenwidth(), root.winfo_screenheight()
 
 
-def campus_banner(master, width):
+def campus_banner(master, width, height):
     """Render the bundled JPEG at display DPI via Windows GDI+, without Pillow."""
     from contextlib import ExitStack
     from ctypes import byref, c_int, c_uint, c_void_p
@@ -1130,7 +1200,7 @@ def campus_banner(master, width):
     # GDI+ uses DWORD-aligned scan lines. Tk's native PPM format uses RGB.
     gdi = ctypes.WinDLL("gdiplus")
     token, photo, surface, graphics = (c_void_p() for _ in range(4))
-    width = max(4, round(width / 4) * 4)
+    width = max(4, (width + 3) // 4 * 4)
     with ExitStack() as release:
         check(gdi.GdiplusStartup(byref(token), byref(StartupInput(1)), None))
         release.callback(gdi.GdiplusShutdown, token)
@@ -1139,7 +1209,9 @@ def campus_banner(master, width):
         w, h = c_uint(), c_uint()
         check(gdi.GdipGetImageWidth(photo, byref(w)))
         check(gdi.GdipGetImageHeight(photo, byref(h)))
-        height = max(1, round(width * h.value / w.value))
+        # Cover the header and trim the old thumbnail's rounded edges.
+        scale = max(width / (w.value - 44), height / (h.value - 4))
+        dw, dh = int(w.value * scale) + 1, int(h.value * scale) + 1
         buf = ctypes.create_string_buffer(width * height * 3)
         check(gdi.GdipCreateBitmapFromScan0(width, height, width * 3, 0x21808, buf, byref(surface)))
         release.callback(gdi.GdipDisposeImage, surface)
@@ -1147,8 +1219,14 @@ def campus_banner(master, width):
         try:
             check(gdi.GdipSetInterpolationMode(graphics, 7))  # HighQualityBicubic
             check(gdi.GdipSetPixelOffsetMode(graphics, 4))
-            check(gdi.GdipGraphicsClear(graphics, 0xFFF2F6FA))
-            check(gdi.GdipDrawImageRectI(graphics, photo, 0, 0, width, height))
+            check(gdi.GdipDrawImageRectI(graphics, photo, (width - dw) // 2, round((height - dh) * .56), dw, dh))
+            brush = c_void_p()
+            area = (c_int * 4)(0, 0, width, height)
+            check(gdi.GdipCreateLineBrushFromRectI(byref(area), 0xF306253E, 0x09032B42, 0, 0, byref(brush)))
+            try:
+                check(gdi.GdipFillRectangleI(graphics, brush, 0, 0, width, height))
+            finally:
+                gdi.GdipDeleteBrush(brush)
         finally:
             gdi.GdipDeleteGraphics(graphics)
         rgb = bytearray(buf.raw)
@@ -1157,7 +1235,7 @@ def campus_banner(master, width):
         return tk.PhotoImage(master=master, data=data, format="PPM")
 
 
-def rounded(canvas, x, y, right, bottom, r, fill, outline="", width=1, tags=()):
+def rounded(canvas, x, y, right, bottom, r, fill, outline="", width=1, tags=(), *, backdrop=None):
     """Nine-slice surface. Cache only the DPI-scaled corners, not whole windows."""
     x, y, right, bottom = map(round, (x, y, right, bottom))
     r = min(round(r), (right - x) // 2, (bottom - y) // 2)
@@ -1165,7 +1243,8 @@ def rounded(canvas, x, y, right, bottom, r, fill, outline="", width=1, tags=()):
         return
     edge = outline or fill
     root = canvas.winfo_toplevel()
-    bg = canvas["bg"]
+    # For nested shapes the visible background is the enclosing surface.
+    bg = backdrop or canvas["bg"]
     key = (bg, fill, edge, r, width)
     if key not in root.corner_cache:
 
@@ -1410,15 +1489,19 @@ class OperatorBar(tk.Canvas):
         w, h = self.winfo_width(), self.winfo_height()
         if w < 10:
             return
+        track = "#EFF3F7"
         rounded(
-            self, 1, 1, w - 2, h - 2, p(9), fill="#EFF3F7", outline=PRIMARY if self.focus_get() is self else ""
+            self, 1, 1, w - 2, h - 2, p(11), fill=track, outline=PRIMARY if self.focus_get() is self else ""
         )
         step = (w - 2 * p(4)) / len(self.labels)
         for i, label in enumerate(self.labels):
             x = p(4) + i * step
             active = i == self.current()
             if active:
-                rounded(self, x, p(4), x + step, h - p(4), p(6), fill=CARD_BG, outline="#CEDFE6")
+                rounded(
+                    self, x, p(4), x + step, h - p(4), p(8), fill=CARD_BG,
+                    outline="#B7D5DB", width=p(1), backdrop=track, tags="selected"
+                )
             self.create_text(
                 x + step / 2,
                 h / 2,
@@ -1478,8 +1561,8 @@ class PlaceholderEntry(tk.Entry):
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        diag_log("APP started", version="1.3", log_path=DIAG_LOG_PATH)
-        self.title("天科校网 v1.3")
+        diag_log("APP started", version="1.4", log_path=DIAG_LOG_PATH)
+        self.title("天科校网 v1.4")
         self._set_initial_geometry()
         self.configure(bg=UI_BG)
         self.option_add("*Font", "{Microsoft YaHei UI} 10")
@@ -1624,25 +1707,45 @@ class App(tk.Tk):
 
     def _header(self):
         p = self.px
-        self.banner = tk.Canvas(self.content, height=p(93), bg=UI_BG, bd=0, highlightthickness=0)
-        self.horizon = self.banner.create_image(0, 0, anchor="e")
-        self.banner_sizes = {}
-        for size in (296, 240, 180):
-            try:
-                self.banner_sizes[size] = campus_banner(self, p(size))
-            except (OSError, AttributeError, tk.TclError):
-                # Decorative artwork should never prevent authentication.
-                break
-        title = tkfont.Font(family=FONT, size=-p(26), weight="bold")
-        self.brand_font = title
-        self.banner.create_text(p(25), p(36), text="天科校网", font=title, fill=TEXT, anchor="w")
-        self.banner.create_text(
-            p(26), p(67), text="校园网一键连接    ·    v1.3", font=(FONT, -p(13)), fill=MUTED, anchor="w"
-        )
-        self.github = RoundButton(
-            self.banner, "", self._open_repository, UI_BG, TEXT, "#DEE9F2", height=36, width=36, icon="github"
-        )
-        self.banner.create_window(p(33) + title.measure("天科校网"), p(36), window=self.github, anchor="w")
+        self.banner = b = tk.Canvas(self.content, bg="#10374B", bd=0, highlightthickness=0, takefocus=True)
+        self.horizon = b.create_image(0, 0, anchor="nw")
+        self.banner_size = self.banner_photo = None
+        self.brand_font = tkfont.Font(family=FONT, size=-p(26), weight="bold")
+        self.brand_left = 0
+        b.create_text(p(25), p(35), text="天科校网", font=self.brand_font, fill="#FFFFFF",
+                      anchor="w", tags="brand")
+        b.create_text(p(26), p(66), text="校园网一键连接    ·    v1.4", font=(FONT, -p(13)),
+                      fill="#E7F7FF", anchor="w", tags="brand")
+        self.repo_x = x = p(52) + self.brand_font.measure("天科校网")
+        self.repo_y = y = p(35)
+        r = p(16)
+        disc = b.create_oval(x-r, y-r, x+r, y+r, fill="white", outline="", width=p(2), tags=("brand", "repo"))
+        b.create_image(x, y, image=self.images["github"], tags=("brand", "repo"))
+
+        def hover(active):
+            b.configure(cursor="hand2" if active else "")
+            b.itemconfigure(disc, fill="#BCEBFD" if active else "white")
+
+        b.tag_bind("repo", "<Enter>", lambda _: hover(True))
+        b.tag_bind("repo", "<Leave>", lambda _: hover(False))
+        b.tag_bind("repo", "<Button-1>", lambda _: self._open_repository())
+        b.bind("<FocusIn>", lambda _: b.itemconfigure(disc, outline="#55DDFF"))
+        b.bind("<FocusOut>", lambda _: b.itemconfigure(disc, outline=""))
+        for key in ("<Return>", "<space>"):
+            b.bind(key, lambda _: (self._open_repository(), "break")[1])
+
+    def _fit_banner(self, width, height, left):
+        self.banner.place(x=0, y=0, width=width, height=height)
+        self.banner.move("brand", left - self.brand_left, 0)
+        self.brand_left = left
+        if self.banner_size == (width, height):
+            return
+        self.banner_size = (width, height)
+        try:
+            self.banner_photo = campus_banner(self, width, height)
+        except (OSError, AttributeError, tk.TclError):
+            self.banner_photo = None
+        self.banner.itemconfigure(self.horizon, image=self.banner_photo or "")
 
     def _open_repository(self):
         try:
@@ -2099,7 +2202,7 @@ class App(tk.Tk):
         w, h = self.canvas.winfo_width(), self.canvas.winfo_height()
         if w < 20 or h < 20:
             return
-        margin, gap, top = p(14 if w < p(818) else 20), p(14), p(94)
+        margin, gap, top = p(14 if w < p(818) else 20), p(14), p(104)
         total = min(w, p(1100 if wide else 590))
         left = (w - total) // 2
         inner = total - 2 * margin
@@ -2115,11 +2218,7 @@ class App(tk.Tk):
         self.canvas.configure(scrollregion=(0, 0, w, page_h))
         # Keep the two panels together when the window is maximized.
         inset = max(0, (page_h - p(574 if wide else 916)) // 2)
-        self.banner.place(x=left, y=inset, width=total, height=top)
-        self.banner.coords(self.horizon, total - margin, top // 2)
-        room = total - margin - p(190)
-        artwork = next((pic for pic in self.banner_sizes.values() if pic.width() <= room), None)
-        self.banner.itemconfigure(self.horizon, image=artwork or "", state="normal" if artwork else "hidden")
+        self._fit_banner(w, top - p(12), left)
         body_h = page_h - top - margin - 2 * inset
         top += inset
         if wide:
@@ -2367,10 +2466,21 @@ class App(tk.Tk):
         self.after_idle(self._update_scroll_region)
 
     def _load_config(self):
+        self._vault_unreadable = False
+        self._storage_warned = False
         try:
-            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-        except Exception:
+            data, legacy = read_accounts(CONFIG_PATH)
+        except FileNotFoundError:
             return
+        except (OSError, ValueError, TypeError):
+            self._vault_unreadable = True
+            self._storage_warning("无法解密或读取已有账号，已保留原文件。请用原 Windows 用户打开。此次可手动联网，但不会覆盖原记录。")
+            return
+        if legacy:
+            try:
+                save_accounts(CONFIG_PATH, data)
+            except OSError:
+                self._storage_warning("旧账号加密迁移失败，原文件可能仍含明文。请检查当前 Windows 用户和文件权限后重试。")
         raw_accounts = data.get("accounts", {})
         if isinstance(raw_accounts, list):
             raw_accounts = {item["account"]: item for item in raw_accounts
@@ -2413,9 +2523,17 @@ class App(tk.Tk):
         self.save_var.set(bool(data.get("save", True)))
         self.save_check.draw()
 
+    def _storage_warning(self, message):
+        if not self._storage_warned:
+            self._storage_warned = True
+            self.after_idle(lambda: messagebox.showwarning("本机账号存储", message, parent=self))
+
     def _save_if_complete(self):
-        if self._account() and self._password():
-            self._save_config()
+        if self._account() and self._password() and not self._vault_unreadable:
+            try:
+                self._save_config()
+            except OSError:
+                self._storage_warning("未能加密保存账号，原配置保持不变。请检查当前用户和文件权限。")
 
     def _save_config(self):
         if self.save_var.get():
@@ -2427,13 +2545,15 @@ class App(tk.Tk):
         self._write_accounts(self.saved_accounts, self.account_order, current)
 
     def _write_accounts(self, accounts, order, current):
+        if self._vault_unreadable:
+            raise OSError("账号文件不可用")
         if not accounts:
             CONFIG_PATH.unlink(missing_ok=True)
             self._stored_default = ""
             return
         APP_DIR.mkdir(parents=True, exist_ok=True)
         record = accounts.get(current, {})
-        payload = json.dumps({
+        save_accounts(CONFIG_PATH, {
             "current_account": current,
             "account": current,
             "password": record.get("password", ""),
@@ -2441,16 +2561,8 @@ class App(tk.Tk):
             "accounts": accounts,
             "account_order": order,
             "save": self.save_var.get(),
-        }, ensure_ascii=False, indent=2)
-        import tempfile
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=APP_DIR, delete=False) as f:
-            temp_path = Path(f.name)
-            f.write(payload)
-        try:
-            os.replace(temp_path, CONFIG_PATH)
-            self._stored_default = current
-        finally:
-            temp_path.unlink(missing_ok=True)
+        })
+        self._stored_default = current
 
     def show_notice(self, message, *, success=False):
         self._modal(

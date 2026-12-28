@@ -6,8 +6,8 @@
 
 | 平台 | 下载 | 使用方式 |
 | --- | --- | --- |
-| Android 手机、Android TV、电视盒子 | [下载 APK · v1.3](https://github.com/gethub-15/TUST-Campus-Network-Auto-Login----Android-and-Windows-/releases/download/v1.3/Android-tust-net-v1.3.apk) | 安装后打开，支持触屏和电视遥控器 |
-| Windows | [下载 EXE · v1.3](https://github.com/gethub-15/TUST-Campus-Network-Auto-Login----Android-and-Windows-/releases/download/v1.3/Windows-tust-net-v1.3.exe) | 直接运行，支持 Wi-Fi 和网线联网 |
+| Android 手机、Android TV、电视盒子 | [下载 APK · v1.4](https://github.com/gethub-15/TUST-Campus-Network-Auto-Login----Android-and-Windows-/releases/download/v1.4/Android-tust-net-v1.4.apk) | 安装后打开，支持触屏和电视遥控器 |
+| Windows | [下载 EXE · v1.4](https://github.com/gethub-15/TUST-Campus-Network-Auto-Login----Android-and-Windows-/releases/download/v1.4/Windows-tust-net-v1.4.exe) | 直接运行，支持 Wi-Fi 和网线联网 |
 | iPhone、iPad | [下载 TUST.scriptable · v1.0](https://github.com/gethub-15/TUST-Campus-Network-Auto-Login----Android-and-Windows-/raw/refs/heads/main/iOS-tust-net/TUST.scriptable) | 用 Scriptable 打开，按下方步骤添加桌面小组件 |
 
 [查看 Android 和 Windows 历史版本](https://github.com/gethub-15/TUST-Campus-Network-Auto-Login----Android-and-Windows-/releases) · [查看 iOS 完整使用说明](./iOS-tust-net/README.md)
@@ -60,6 +60,7 @@
 
 ## 更新记录
 
+- **Android / Windows v1.4**　本地账号和密码加密保存，首次打开自动迁移旧记录。Windows 更新顶部图片和联网方式选中框。
 - **iOS v1.0**　新增 Scriptable 桌面小组件，支持选择账号、联网、注销和刷新流量或套餐。
 - **Android / Windows v1.3**　区分当前在线账号和界面所选账号，修正跨账号注销与查询逻辑。
 - **Android / Windows v1.2**　新增本机账号删除和自助服务锁定提示，修复中国联通重新联网及 Android TV 遥控器切换账号的问题。
@@ -68,8 +69,8 @@
 
 首次使用时请自行填写学号和密码。学校认证和自助查询接口使用明文 HTTP，请仅在可信网络上使用。
 
-- **Android** 会在本机保存登录信息，方便下次使用。
-- **Windows** 勾选「保存账号密码到本机」后，配置保存在 `%APPDATA%\TustCampusLogin\config.json`。该文件含明文密码，请勿分享。
+- **Android** 使用 AES-256-GCM 加密保存登录信息，密钥由 Android Keystore 管理。升级时请直接覆盖安装。
+- **Windows** 勾选「保存账号密码到本机」后，配置保存在 `%APPDATA%\TustCampusLogin\config.json`。v1.4 使用当前 Windows 用户的 DPAPI 加密。请退出旧版后用同一用户运行新版。
 - **iOS / iPadOS** 将密码保存在 Scriptable 钥匙串中。小组件会显示完整学号，分享截图前请遮挡。
 
 Android 和 Windows 检测联通网络连通性时会访问 `www.msftconnecttest.com`，该请求不携带学号或密码。

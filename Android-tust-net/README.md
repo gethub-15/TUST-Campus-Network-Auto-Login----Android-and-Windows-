@@ -11,6 +11,12 @@
 - 适配 Android TV 遥控器焦点操作。
 - 操作失败时点击“关闭”收起提示。
 
+## v1.4
+
+- 本机保存的账号、密码、历史记录和查询暂停时间统一使用 AES-256-GCM 加密，密钥由 Android Keystore 管理。
+- 从 v1.3 直接覆盖安装，首次打开会自动迁移。请勿先卸载或清除应用数据。迁移失败时请留意提示，旧数据可能仍为明文。
+- 本次仅调整本地存储。校园网接口仍使用 HTTP，请在可信网络使用。
+
 ## v1.3
 
 注销前重新确认本机在线账号和线路。登录及流量、套餐查询使用界面选中的账号。
@@ -29,11 +35,7 @@
 
 推荐使用 Android Studio 打开本项目构建。
 
-如果本机已安装 Android SDK 和 JDK，也可以参考 `build-apk.ps1` 手动构建。脚本默认使用作者本机测试路径，其他电脑可通过参数指定：
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\build-apk.ps1 -AndroidSdk "D:\android_studio\Sdk" -JavaHome "D:\android_studio\install\jbr"
-```
+手动构建前，请设置 ANDROID_HOME、JAVA_HOME 和 TUST_SIGNING_PASSWORD 环境变量，随后运行 build-apk.ps1。最后一个变量仅用于本机签名，请勿将其值写入仓库。调试密钥由构建脚本在本机生成。
 
 ## 声明
 

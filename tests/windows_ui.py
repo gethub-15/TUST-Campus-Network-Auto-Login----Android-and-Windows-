@@ -82,9 +82,25 @@ with tempfile.TemporaryDirectory() as directory, patch.object(app.CampusClient, 
         combo = window.account_entry
         assert window.winfo_width() <= app.work_area()[2] and window.winfo_height() < app.work_area()[3]
         assert window.form_panel.winfo_reqheight() <= window.form_panel.winfo_height()
-        assert list(window.banner_sizes) == [296, 240, 180]
+        assert window.banner_photo is not None
+        bar = window.operator_combo
+        for index in range(len(app.OPERATORS)):
+            bar.current(index)
+            corners = [item for item in bar.find_withtag("selected") if bar.type(item) == "image"]
+            assert len(corners) == 4
+            for i, item in enumerate(corners):
+                img = bar.itemcget(item, "image")
+                end = int(bar.tk.call("image", "width", img)) - 1
+                x, y = (end if i % 2 else 0), (end if i >= 2 else 0)
+                assert tuple(bar.tk.call(img, "get", x, y)) == (239, 243, 247)
+                assert tuple(bar.tk.call(img, "get", end - x, end - y)) == (255, 255, 255)
+        bar.current(0)
+        print("PASS rounded selection corners for all four operators")
+        assert b"10000001" not in app.CONFIG_PATH.read_bytes()
+        assert b"first" not in app.CONFIG_PATH.read_bytes()
         with patch.object(app.webbrowser,"open",return_value=True) as browser:
-            window.github.event_generate("<Button-1>", x=10, y=10)
+            for event in ("<Motion>", "<Button-1>", "<ButtonRelease-1>"):
+                window.banner.event_generate(event, x=window.brand_left + window.repo_x, y=window.repo_y)
             browser.assert_called_once_with("https://github.com/gethub-15/TUST-Campus-Network-Auto-Login----Android-and-Windows-")
             assert calls == [("10000001", "first", 0)]
         assert window.eye_button.winfo_ismapped()
@@ -111,7 +127,8 @@ with tempfile.TemporaryDirectory() as directory, patch.object(app.CampusClient, 
         bar.event_generate("<Button-1>",x=bar.winfo_width()*3//8,y=8)
         wait_for_result()
         assert calls[-1] == ("20000002", "second", 1)
-        saved = json.loads(app.CONFIG_PATH.read_text("utf8"))
+        saved, legacy = app.read_accounts(app.CONFIG_PATH)
+        assert not legacy
         assert saved["current_account"] == "20000002" and saved["accounts"]["20000002"]["password"] == "second"
         assert tuple(window.account_order) == ("20000002", "10000001")
         def select(index):
@@ -135,7 +152,8 @@ with tempfile.TemporaryDirectory() as directory, patch.object(app.CampusClient, 
             window.refresh()
             wait_for_result()
         assert not window.wifi_login_button.enabled
-        saved = json.loads(app.CONFIG_PATH.read_text("utf8"))
+        saved, legacy = app.read_accounts(app.CONFIG_PATH)
+        assert not legacy
         assert saved["current_account"] == "20000002" and saved["accounts"]["20000002"]["operator"] == "中国联通"
         print("PASS dropdown, migration, typed ID, credential save without login, operator change and stale results")
         scaling = window.tk.call("tk", "scaling")
@@ -146,7 +164,9 @@ with tempfile.TemporaryDirectory() as directory, patch.object(app.CampusClient, 
             spin(90)
             assert window._wide == (width >= window.px(766))
             bounds = window.banner.bbox(window.horizon)
-            assert bounds and bounds[0] >= window.github.winfo_x() + window.github.winfo_width()
+            assert bounds and bounds[:2] == (0, 0)
+            assert window.banner.winfo_width() <= bounds[2] < window.banner.winfo_width() + 4
+            assert window.banner.winfo_width() == window.canvas.winfo_width()
             assert 0 <= bounds[1] < bounds[3] <= window.banner.winfo_height()
             small = check_rows(4)
             window._set_result("当前账号已连接：设备 IP 192.0.2.1", plan)
